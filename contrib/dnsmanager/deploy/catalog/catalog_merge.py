@@ -14,6 +14,13 @@ def plan(primary, peer, table):
     b={str(r['id']):copy.deepcopy(r) for r in peer}
     if len(a)!=len(primary) or len(b)!=len(peer):raise ValueError('Duplicate primary key')
     identity='cf_zone_id' if table=='cloudflare_zones' else 'cf_record_id'
+    if table=='cloudflare_zones':
+        left_identity={row[identity]:key for key,row in a.items()}
+        right_identity={row[identity]:key for key,row in b.items()}
+        if len(left_identity)!=len(a) or len(right_identity)!=len(b):
+            raise ValueError('Duplicate provider identity')
+        if any(left_identity[value]!=right_identity[value] for value in left_identity.keys()&right_identity.keys()):
+            raise ValueError('Provider identity has different local IDs; explicit ID alignment is required')
     operations={'primary':[],'peer':[]}
     for key in sorted(a.keys()|b.keys(),key=int):
         left,right=a.get(key),b.get(key)

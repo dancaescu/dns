@@ -12,6 +12,10 @@ They never connect to production.
   signing and independent publication verification, replay and GTID checks.
 - `catalog_fixture.py`: synthetic catalog merge, exact content preservation,
   preimage drift and receipt-path rejection.
+- `catalog_alignment_fixture.py`: explicit local-ID alignment with unique/FK
+  constraints, timestamp preservation, no binary-log writes, stale preimages,
+  and rollback after a failure. This is preparation; live ID migration requires
+  separate approval because identifiers used by clients can change.
 - `test_native_signer.py`: run in the `server/native/Dockerfile` image with the
   application mounted at `/app`; tests RSA, ECDSA and Ed25519, NSEC/NSEC3,
   independent verification, tampered records and keys.

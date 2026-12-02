@@ -16,6 +16,9 @@ class MergeTests(unittest.TestCase):
         with self.assertRaises(ValueError):verify_preimage(p['peer'][0],a)
     def test_identity_conflict_rejected(self):
         with self.assertRaises(ValueError):plan([{'id':1,'cf_zone_id':'a'}],[{'id':1,'cf_zone_id':'b'}],'cloudflare_zones')
+    def test_same_provider_under_different_ids_requires_alignment(self):
+        with self.assertRaisesRegex(ValueError,'explicit ID alignment'):
+            plan([{'id':1,'cf_zone_id':'a'}],[{'id':2,'cf_zone_id':'a'}],'cloudflare_zones')
     def test_unreviewed_zone_change_rejected(self):
         with self.assertRaises(ValueError):plan([{'id':1,'cf_zone_id':'a','name':'a.example'}],[{'id':1,'cf_zone_id':'a','name':'b.example'}],'cloudflare_zones')
     def test_overlapping_dns_record_change_rejected(self):

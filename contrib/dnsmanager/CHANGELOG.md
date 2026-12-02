@@ -14,6 +14,7 @@ All notable changes to the DNS Manager web application and MyDNS server will be 
 - Repair MyDNS signature and denial-record responses against the deployed schema, preserving the existing production DNS/security/transfer changes.
 - Renew signatures through fenced automatic jobs, and expose DS records only after the matching DNSKEY is published.
 - Qualify actual DNS responses before activating the fleet.
+- Reject catalog merges that mistake different local IDs for new Cloudflare zones. Prepare a separately approved ID alignment that preserves DNS values and creation history, with transaction rollback and foreign-reference checks.
 
 ## [Unreleased]
 
