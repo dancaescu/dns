@@ -16,7 +16,7 @@ import subprocess
 import tarfile
 import time
 
-from fleet_checks import compare, configuration, health_checks, probes, run
+from fleet_checks import compare, configuration, health_checks, probes, run, same_soa_response
 from prepare_host import prepare
 
 
@@ -143,7 +143,10 @@ def restore(root, state):
     for binary in ['mydns', 'mydns-xfer']:
         source = root / 'backups/usr/local/sbin' / binary
         if source.exists():
-            shutil.copy2(source, pathlib.Path('/usr/local/sbin') / binary)
+            destination = pathlib.Path('/usr/local/sbin') / binary
+            temporary = destination.with_name(binary + '.nsadmin-restore')
+            shutil.copy2(source, temporary)
+            temporary.replace(destination)
     for name in ['dnsmanager-database.ini', 'dnsmanager-notify.conf', 'dnsmanager-signer.json']:
         source = root / 'backups/etc/multitel' / name
         if source.exists():
@@ -270,7 +273,7 @@ def main():
                 old = {(r['name'], r['protocol']): r for r in state['nativeDnsBefore']}
                 for row in state['nativeDnsAfter']:
                     previous = old[(row['name'], row['protocol'])]
-                    if previous.get('rcode') == 0 and previous.get('answers') and row != previous:
+                    if previous.get('rcode') == 0 and previous.get('answers') and not same_soa_response(previous, row):
                         raise RuntimeError('Authoritative DNS response changed after activation')
             elif service_active('mydns'):
                 raise RuntimeError('Previously inactive MyDNS was unexpectedly started')

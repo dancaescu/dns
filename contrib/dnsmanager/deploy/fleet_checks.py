@@ -133,6 +133,28 @@ def health_checks(target):
     return checks
 
 
+def same_soa_response(before, after):
+    """Allow legitimate live-zone version advancement, never regression."""
+    if any(before.get(k) != after.get(k) for k in ['name', 'protocol', 'rcode']):
+        return False
+    old, new = before.get('answers', []), after.get('answers', [])
+    if not old or len(old) != len(new) or after.get('failed'):
+        return False
+    for left, right in zip(old, new):
+        left, right = left.split(), right.split()
+        if len(left) != 7 or len(right) != 7 or left[:2] + left[3:] != right[:2] + right[3:]:
+            return False
+        try:
+            previous, current = int(left[2]), int(right[2])
+        except ValueError:
+            return False
+        if not (0 <= previous < 2**32 and 0 <= current < 2**32):
+            return False
+        if (current - previous) % 2**32 >= 2**31:
+            return False
+    return True
+
+
 if __name__ == '__main__':
     import sys
     config = configuration(sys.argv[1])
