@@ -16,7 +16,7 @@ import subprocess
 import tarfile
 import time
 
-from fleet_checks import compare, configuration, health_checks, probes, run, same_soa_response
+from fleet_checks import compare, configuration, database_profile_fingerprint, health_checks, mydns_exec_path, probes, run, same_soa_response
 from prepare_host import prepare
 
 
@@ -147,6 +147,13 @@ def restore(root, state):
             temporary = destination.with_name(binary + '.nsadmin-restore')
             shutil.copy2(source, temporary)
             temporary.replace(destination)
+    alternate = state.get('nativeExecPath')
+    if alternate and alternate != '/usr/local/sbin/mydns':
+        source = root / 'backups' / alternate.lstrip('/')
+        destination = pathlib.Path(alternate)
+        temporary = destination.with_name(destination.name + '.nsadmin-restore')
+        shutil.copy2(source, temporary, follow_symlinks=False)
+        temporary.replace(destination)
     for name in ['dnsmanager-database.ini', 'dnsmanager-notify.conf', 'dnsmanager-signer.json']:
         source = root / 'backups/etc/multitel' / name
         if source.exists():
@@ -195,12 +202,15 @@ def main():
             if not all(service_active(s) for s in ['dnsmanager-publisher', 'dnsmanager-worker']):
                 raise RuntimeError('Coordinated services did not become healthy')
         else:
+            state['nativeExecPath'] = mydns_exec_path(run(['systemctl', 'show', 'mydns', '-p', 'ExecStart'], text=True))
             for path in ['/etc/systemd/system/dnsmanager.service', '/etc/systemd/system/dnsmanager-worker.service',
                          '/etc/systemd/system/dnsmanager-publisher.service', '/usr/local/sbin/mydns',
                          '/usr/local/sbin/mydns-xfer', '/etc/multitel/dnsmanager-database.ini',
                          '/etc/multitel/dnsmanager-notify.conf', '/etc/multitel/dnsmanager-signer.json',
                          '/etc/mydns/mydns.conf']:
                 backup(path, root / 'backups')
+            if state['nativeExecPath'] != '/usr/local/sbin/mydns':
+                backup(state['nativeExecPath'], root / 'backups')
             state['mydnsWasActive'] = service_active('mydns')
             state['apiWasActive'] = service_active('dnsmanager')
             if state['mydnsWasActive']:
@@ -208,6 +218,7 @@ def main():
                 if not any(row.get('rcode') == 0 and row.get('answers') for row in state['nativeDnsBefore']):
                     raise RuntimeError('No healthy authoritative DNS baseline; refusing activation')
             state['portalProfileHash'] = digest('/etc/multitel/database.ini')
+            state['portalProfileStableHash'] = database_profile_fingerprint(pathlib.Path('/etc/multitel/database.ini').read_bytes().decode())
             save(receipt, state)
             release = extract(root, manifest)
             # Package operations are provision-only; they do not install/start a DNS server.
@@ -251,6 +262,12 @@ def main():
                 shutil.copy2(release / 'runtime' / binary, temporary)
                 temporary.chmod(0o755)
                 temporary.replace(destination)
+            if state['nativeExecPath'] != '/usr/local/sbin/mydns':
+                alias = pathlib.Path(state['nativeExecPath'])
+                temporary = alias.with_name(alias.name + '.nsadmin-new')
+                temporary.symlink_to('/usr/local/sbin/mydns')
+                temporary.replace(alias)
+                state['nativeExecutableAliasNormalized'] = True
             # Enable the qualified response adapter. Per-zone DNSSEC settings
             # and keys still determine whether a zone has signed responses.
             mydns_config = pathlib.Path('/etc/mydns/mydns.conf')
@@ -269,6 +286,9 @@ def main():
                 time.sleep(2)
                 if not service_active('mydns'):
                     raise RuntimeError('MyDNS did not return healthy')
+                pid = run(['systemctl', 'show', 'mydns', '-p', 'MainPID', '--value'], text=True).strip()
+                if digest('/proc/' + pid + '/exe') != manifest['files']['runtime/mydns']['sha256']:
+                    raise RuntimeError('Running MyDNS binary differs from the qualified artifact')
                 state['nativeDnsAfter'] = native_queries(sorted({r['name'] for r in state['nativeDnsBefore']}))
                 old = {(r['name'], r['protocol']): r for r in state['nativeDnsBefore']}
                 for row in state['nativeDnsAfter']:
@@ -277,7 +297,8 @@ def main():
                         raise RuntimeError('Authoritative DNS response changed after activation')
             elif service_active('mydns'):
                 raise RuntimeError('Previously inactive MyDNS was unexpectedly started')
-            if digest('/etc/multitel/database.ini') != state['portalProfileHash']:
+            state['portalProfileAfterHash'] = digest('/etc/multitel/database.ini')
+            if database_profile_fingerprint(pathlib.Path('/etc/multitel/database.ini').read_bytes().decode()) != state['portalProfileStableHash']:
                 raise RuntimeError('Shared portal database configuration changed')
             state['installedRelease'] = str(release)
             state['workersRemainInactive'] = not service_active('dnsmanager-worker') and not service_active('dnsmanager-publisher')

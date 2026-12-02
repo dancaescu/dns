@@ -1,5 +1,5 @@
 import unittest
-from fleet_checks import same_soa_response
+from fleet_checks import database_profile_fingerprint, mydns_exec_path, same_soa_response
 
 
 def response(serial=100, **changes):
@@ -8,6 +8,28 @@ def response(serial=100, **changes):
 
 
 class LiveChecks(unittest.TestCase):
+    def test_known_native_paths_are_explicitly_supported(self):
+        for path in ['/usr/local/sbin/mydns', '/usr/local/sbin/mydns.stable']:
+            self.assertEqual(mydns_exec_path('{ path=' + path + ' ; argv[]=... }'), path)
+        with self.assertRaises(ValueError):
+            mydns_exec_path('{ path=/unexpected/program ; argv[]=... }')
+    def test_monitor_observations_do_not_change_bound_profile(self):
+        first = '[portal]\nhostname=localhost\nusername=user\npassword=secret\nactive=1\npriority=10\n'
+        second = first.replace('active=1', 'active=0').replace('priority=10', 'priority=80')
+        self.assertEqual(database_profile_fingerprint(first), database_profile_fingerprint(second))
+
+    def test_credentials_endpoints_tls_and_structure_remain_bound(self):
+        first = '[portal]\nhostname=localhost\npassword=secret\nssl_ca=/etc/ca.pem\nactive=1\npriority=10\n'
+        for old, new in [('secret', 'changed'), ('localhost', 'remote'), ('ca.pem', 'other.pem'), ('portal', 'other'), ('\n', '\r\n')]:
+            self.assertNotEqual(database_profile_fingerprint(first), database_profile_fingerprint(first.replace(old, new)))
+
+    def test_ambiguous_monitor_fields_fail_closed(self):
+        for value in ['yes', '1 extra', '2']:
+            with self.assertRaises(ValueError):
+                database_profile_fingerprint('[portal]\nactive=' + value + '\n')
+        with self.assertRaises(Exception):
+            database_profile_fingerprint('[portal]\nactive=1\nactive=0\n')
+
     def test_same_and_forward_serial(self):
         self.assertTrue(same_soa_response(response(), response()))
         self.assertTrue(same_soa_response(response(), response(105)))

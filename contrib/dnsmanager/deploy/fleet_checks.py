@@ -1,9 +1,32 @@
 """Read-only, host-local acceptance checks shared by the serial rollout."""
 import concurrent.futures
+import configparser
 import hashlib
 import json
 import re
 import subprocess
+
+
+def database_profile_fingerprint(raw):
+    """Bind config bytes except the existing monitor's numeric observations."""
+    parser = configparser.RawConfigParser(strict=True, interpolation=None)
+    parser.read_string(raw)
+    output = []
+    for line in raw.splitlines(keepends=True):
+        if re.match(r'^\s*(active|priority)\s*=', line, re.I):
+            match = re.fullmatch(r'([ \t]*(active|priority)[ \t]*=[ \t]*)([0-9]+)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?', line, re.I)
+            if not match or (match[2].lower() == 'active' and match[3] not in ['0', '1']):
+                raise ValueError('Ambiguous endpoint-monitor observation')
+            line = match[1] + '<monitor>' + match[4] + (match[5] or '')
+        output.append(line)
+    return hashlib.sha256(''.join(output).encode()).hexdigest()
+
+
+def mydns_exec_path(unit_definition):
+    match = re.search(r'\bpath=([^ ;}]+)', unit_definition)
+    if not match or match[1] not in ['/usr/local/sbin/mydns', '/usr/local/sbin/mydns.stable']:
+        raise ValueError('Unexpected MyDNS executable path')
+    return match[1]
 
 
 def run(argv, **kwargs):
