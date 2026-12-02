@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from catalog_alignment import prepare, sql
 
@@ -17,6 +18,10 @@ def fixtures():
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_json_transport_preserves_numeric_id_mapping(self):
+        primary, peer = fixtures()
+        plan = prepare(primary, peer)
+        self.assertEqual(sql(plan), sql(json.loads(json.dumps(plan))))
     def test_aligns_ids_and_preserves_history_and_related_load_balancers(self):
         primary, peer = fixtures()
         plan = prepare(primary, peer)

@@ -107,6 +107,9 @@ def literal(value):
 
 def sql(plan):
     """Caller must back up, compare current digest, and add favorite first."""
+    plan = copy.deepcopy(plan)
+    for name in ['zoneMap', 'recordMap']:
+        plan[name] = {int(old): int(new) for old, new in plan[name].items()}
     statements = ['SET SESSION sql_log_bin=0;', 'SET SESSION foreign_key_checks=0;',
                   'SET autocommit=0;', 'LOCK TABLES ' + ','.join('did.' + t + ' WRITE' for t in TABLES) + ';',
                   'SET @nsadmin_ok=1;']

@@ -148,6 +148,9 @@ def restore(root, state):
         source = root / 'backups/etc/multitel' / name
         if source.exists():
             shutil.copy2(source, pathlib.Path('/etc/multitel') / name)
+    mydns_config = root / 'backups/etc/mydns/mydns.conf'
+    if mydns_config.exists():
+        shutil.copy2(mydns_config, '/etc/mydns/mydns.conf')
     run(['systemctl', 'daemon-reload'])
     if state['mydnsWasActive']:
         run(['systemctl', 'restart', 'mydns.service'])
@@ -192,7 +195,8 @@ def main():
             for path in ['/etc/systemd/system/dnsmanager.service', '/etc/systemd/system/dnsmanager-worker.service',
                          '/etc/systemd/system/dnsmanager-publisher.service', '/usr/local/sbin/mydns',
                          '/usr/local/sbin/mydns-xfer', '/etc/multitel/dnsmanager-database.ini',
-                         '/etc/multitel/dnsmanager-notify.conf', '/etc/multitel/dnsmanager-signer.json']:
+                         '/etc/multitel/dnsmanager-notify.conf', '/etc/multitel/dnsmanager-signer.json',
+                         '/etc/mydns/mydns.conf']:
                 backup(path, root / 'backups')
             state['mydnsWasActive'] = service_active('mydns')
             state['apiWasActive'] = service_active('dnsmanager')
@@ -244,6 +248,19 @@ def main():
                 shutil.copy2(release / 'runtime' / binary, temporary)
                 temporary.chmod(0o755)
                 temporary.replace(destination)
+            # Enable the qualified response adapter. Per-zone DNSSEC settings
+            # and keys still determine whether a zone has signed responses.
+            mydns_config = pathlib.Path('/etc/mydns/mydns.conf')
+            metadata = mydns_config.stat()
+            content, count = re.subn(r'(?im)^\s*dnssec-enabled\s*=.*$', 'dnssec-enabled = yes', mydns_config.read_text())
+            if not count:
+                content = content.rstrip() + '\ndnssec-enabled = yes\n'
+            temporary = mydns_config.with_suffix('.nsadmin-new')
+            temporary.write_text(content)
+            temporary.chmod(metadata.st_mode & 0o777)
+            os.chown(temporary, metadata.st_uid, metadata.st_gid)
+            temporary.replace(mydns_config)
+            state['dnssecResponseModuleEnabled'] = True
             if state['mydnsWasActive']:
                 run(['systemctl', 'restart', 'mydns.service'])
                 time.sleep(2)
