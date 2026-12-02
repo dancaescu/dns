@@ -40,6 +40,7 @@ typedef enum {
  * Returns: GEOIP_CTX* on success, NULL on failure
  */
 GEOIP_CTX* geoip_init(SQL *db);
+void geoip_detach_after_fork(GEOIP_CTX *ctx);
 
 /*
  * Free GeoIP context

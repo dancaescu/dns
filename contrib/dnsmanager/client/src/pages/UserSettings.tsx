@@ -8,7 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Checkbox } from "../components/ui/checkbox";
 import { apiRequest } from "../lib/api";
-import { toast } from "../components/ui/toast";
+import { toast, ToastContainer } from "../components/ui/toast";
 import { Layout } from "../components/Layout";
 
 interface Token {
@@ -45,7 +45,15 @@ const AVAILABLE_SCOPES = [
   { value: "cloudflare:write", label: "Cloudflare: Write", description: "Manage Cloudflare records" },
 ];
 
-export function UserSettings({ user, onLogout }: { user: any; onLogout: () => void }) {
+export function UserSettings({
+  user,
+  onLogout,
+  onImpersonate,
+}: {
+  user: any;
+  onLogout: () => void;
+  onImpersonate?: (token: string, user: any) => void;
+}) {
   const navigate = useNavigate();
   const [tokens, setTokens] = useState<Token[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -155,11 +163,11 @@ export function UserSettings({ user, onLogout }: { user: any; onLogout: () => vo
     }
 
     try {
-      await apiRequest(`/users/${user.id}/password`, {
-        method: "PUT",
+      await apiRequest("/auth/change-password", {
+        method: "POST",
         body: JSON.stringify({
-          current_password: currentPassword,
-          new_password: newPassword,
+          currentPassword,
+          newPassword,
         }),
       });
       setCurrentPassword("");
@@ -219,6 +227,7 @@ export function UserSettings({ user, onLogout }: { user: any; onLogout: () => vo
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       breadcrumbs={[{ label: "My Settings" }]}
     >
       <div className="mx-auto max-w-7xl space-y-6">
@@ -548,6 +557,7 @@ export function UserSettings({ user, onLogout }: { user: any; onLogout: () => vo
           </div>
         )}
       </div>
+      <ToastContainer />
     </Layout>
   );
 }

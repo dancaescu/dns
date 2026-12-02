@@ -19,6 +19,7 @@
 **************************************************************************************************/
 
 #include "named.h"
+#include "../lib/axfr.h"
 
 
 QUEUE 		*TaskArray[PERIODIC_TASK+1][LOW_PRIORITY_TASK+1];
@@ -38,6 +39,45 @@ static int	got_sigusr1 = 0,
 	   	got_sighup = 0,
 	   	got_sigalrm = 0,		/* Signal flags */
 	   	got_sigchld = 0;		/* Signal flags */
+
+/* Prime in-process memzone with AXFR data (avoids broken shared-pointer state
+ * from a separate mydns-xfer process). Only runs when authoritative-mode=memzone. */
+static void
+prime_memzone_from_axfr(SQL *db) {
+  const char *auth_mode = conf_get(&Conf, "authoritative-mode", NULL);
+  if (!auth_mode || strcasecmp(auth_mode, "memzone") != 0) {
+    return;
+  }
+
+  if (!Memzone) {
+    Warnx(_("memzone not initialized; skipping AXFR preload"));
+    return;
+  }
+
+  axfr_zone_t *zones = NULL;
+  int zone_count = 0;
+  if (axfr_load_zones_auto(db, 0, &zones, &zone_count) != 0 || zone_count == 0) {
+    Warnx(_("No zones loaded from zone-masters.conf; skipping AXFR preload"));
+    if (zones) free(zones);
+    return;
+  }
+
+  Notice(_("AXFR preload: pulling %d zone(s) into memzone"), zone_count);
+  for (int i = 0; i < zone_count; i++) {
+    axfr_result_t result;
+    memset(&result, 0, sizeof(result));
+
+    if (axfr_transfer_zone(db, &zones[i], &result) == 0 && result.status == AXFR_SUCCESS) {
+      Notice(_("AXFR preload OK: %s (%d records)"), zones[i].zone_name, result.records_added);
+    } else {
+      Warnx(_("AXFR preload FAILED for %s: %s"), zones[i].zone_name,
+            result.error_message ? result.error_message : "unknown error");
+    }
+
+    axfr_free_zone(&zones[i]);
+  }
+  free(zones);
+}
 static int 	shutting_down = 0;		/* Shutdown in progress? */
 
 int		run_as_root = 0;		/* Run as root user? */
@@ -637,7 +677,10 @@ named_shutdown(int signo) {
 
   /* Free Memzone context */
   if (Memzone) {
-    memzone_free(Memzone);
+    if (Servers == NULL)
+      memzone_detach(Memzone);
+    else
+      memzone_free(Memzone);
     Memzone = NULL;
   }
 
@@ -916,7 +959,7 @@ buildIOtaskItem(TASK *t) {
   struct pollfd		*item = NULL;
 
   /* Debug: Log all IO tasks with NEED_RECURSIVE_FWD_READ status */
-  if (t->status == 262417) { /* NEED_RECURSIVE_FWD_READ */
+  if (debug_schedule && t->status == 262417) { /* NEED_RECURSIVE_FWD_READ */
     Warnx(_("DEBUG buildIOtaskItem: Master task fd=%d, status=%d, has_fd=%d, needs_mask=%d"),
           t->fd, t->status, (t->fd != 0), (t->status & (Needs2Read|Needs2Write)));
   }
@@ -934,11 +977,11 @@ buildIOtaskItem(TASK *t) {
     }
 
     /* Debug: Log when master task is added to items */
-    if (t->status == 262417) {
+    if (debug_schedule && t->status == 262417) {
       Warnx(_("DEBUG buildIOtaskItem: Master task ADDED to poll items, fd=%d, events=%d"),
             item->fd, item->events);
     }
-  } else if (t->status == 262417) {
+  } else if (debug_schedule && t->status == 262417) {
     Warnx(_("DEBUG buildIOtaskItem: Master task NOT added - fd check or status check failed"));
   }
   return item;
@@ -974,25 +1017,43 @@ scheduleTask(TASK *t,
   taskexec_t	res = checkTaskTimedOut(t, timeoutWanted);
   struct pollfd	*item = NULL;
 
+  if (debug_schedule)
+    Warnx(_("DEBUG scheduleTask: ENTRY - task type=%d, status=%d, fd=%d, checkResult=%d"),
+          t->type, t->status, t->fd, res);
+
   if ((res != TASK_CONTINUE)
       && (res != TASK_EXECUTED)
-      && (res != TASK_DID_NOT_EXECUTE)) return;
+      && (res != TASK_DID_NOT_EXECUTE)) {
+    if (debug_schedule)
+      Warnx(_("DEBUG scheduleTask: EARLY RETURN due to checkTaskTimedOut result=%d"), res);
+    return;
+  }
 
   if ((t->status & Needs2Exec) && (t->type != PERIODIC_TASK))
     *timeoutWanted = 0;
 
+  if (debug_schedule)
+    Warnx(_("DEBUG scheduleTask: About to call buildIOtaskItem"));
   item = buildIOtaskItem(t);
+  if (debug_schedule)
+    Warnx(_("DEBUG scheduleTask: buildIOtaskItem returned item=%p"), (void*)item);
 
   if (item) {
     int fd = item->fd;
     int i;
+    if (debug_schedule)
+      Warnx(_("DEBUG scheduleTask: item != NULL, fd=%d, current numfds=%d"), fd, *numfds);
     for (i = 0; i < *numfds; i++) {
       if (items
 	  && ((&(*items)[i])->fd == fd)) {
+	if (debug_schedule)
+	  Warnx(_("DEBUG scheduleTask: fd=%d already in items[%d], just OR'ing events"), fd, i);
 	(&(*items)[i])->events |= item->events;
 	return;
       }
     }
+    if (debug_schedule)
+      Warnx(_("DEBUG scheduleTask: fd=%d NOT found, adding as items[%d]"), fd, *numfds);
     *numfds += 1;
     if (*numfds > *maxnumfds) {
       *items = (struct pollfd*)REALLOCATE(*items, *numfds * sizeof(struct pollfd), struct pollfd[]);
@@ -1000,7 +1061,12 @@ scheduleTask(TASK *t,
     }
 
     memcpy(&((*items)[*numfds-1]), item, sizeof(*item));
+    if (debug_schedule)
+      Warnx(_("DEBUG scheduleTask: Copied item to items[%d], numfds now=%d"), *numfds-1, *numfds);
 
+  } else {
+    if (debug_schedule)
+      Warnx(_("DEBUG scheduleTask: item == NULL, not adding to poll array"));
   }
   return;
 }
@@ -1024,20 +1090,22 @@ static void
 scheduleTasks(struct pollfd *items[], int *timeoutWanted, int *numfds, int *maxnumfds) {
   int i = 0, j = 0;
 
-  /* Debug: Log IO_TASK queue before scheduling */
-  QUEUE *ioTaskQ = TaskArray[IO_TASK][HIGH_PRIORITY_TASK];
-  TASK *temp = ioTaskQ->head;
-  int count = 0;
-  while (temp) {
-    if (temp->status == 262417) { /* NEED_RECURSIVE_FWD_READ */
-      Warnx(_("DEBUG scheduleTasks: Found master task in IO_TASK queue, fd=%d, status=%d"),
-            temp->fd, temp->status);
+  if (debug_schedule) {
+    /* Debug: Log IO_TASK queue before scheduling */
+    QUEUE *ioTaskQ = TaskArray[IO_TASK][HIGH_PRIORITY_TASK];
+    TASK *temp = ioTaskQ->head;
+    int count = 0;
+    while (temp) {
+      if (temp->status == 262417) { /* NEED_RECURSIVE_FWD_READ */
+        Warnx(_("DEBUG scheduleTasks: Found master task in IO_TASK queue, fd=%d, status=%d"),
+              temp->fd, temp->status);
+      }
+      temp = temp->next;
+      count++;
     }
-    temp = temp->next;
-    count++;
-  }
-  if (count > 0) {
-    Warnx(_("DEBUG scheduleTasks: IO_TASK queue has %d tasks"), count);
+    if (count > 0) {
+      Warnx(_("DEBUG scheduleTasks: IO_TASK queue has %d tasks"), count);
+    }
   }
 
   for (i = NORMAL_TASK; i <= PERIODIC_TASK; i++) {
@@ -1063,7 +1131,7 @@ run_tasks(struct pollfd items[], int numfds) {
   struct pollfd *item = NULL;
 
   /* Debug: Log all tasks in IO_TASK HIGH_PRIORITY queue */
-  {
+  if (debug_schedule) {
     QUEUE *ioTaskQ = TaskArray[IO_TASK][HIGH_PRIORITY_TASK];
     TASK *temp = ioTaskQ->head;
     int count = 0;
@@ -1086,7 +1154,7 @@ run_tasks(struct pollfd items[], int numfds) {
 	next_task = t->next;
 
 	/* Debug: Log recursive tasks */
-	if (TaskIsRecursive(t->status)) {
+	if (debug_schedule && TaskIsRecursive(t->status)) {
 	  Warnx(_("DEBUG run_tasks: Found recursive task %s, type=%d, status=%d, fd=%d"),
 	        t->qname, t->type, t->status, t->fd);
 	}
@@ -1101,6 +1169,13 @@ run_tasks(struct pollfd items[], int numfds) {
 	      rfd |= item->revents & POLLIN;
 	      wfd |= item->revents & POLLOUT;
 	      efd |= item->revents & (POLLERR|POLLNVAL|POLLHUP);
+	      if (debug_schedule && item->revents != 0) {
+	        static int log_count = 0;
+	        if (log_count++ < 5) {
+	          Warnx(_("DEBUG run_tasks: Found activity on fd=%d, revents=%x, rfd=%d, wfd=%d, efd=%d"),
+	                fd, item->revents, rfd, wfd, efd);
+	        }
+	      }
 #if DEBUG_ENABLED
 	      DebugX("enabled", 1, _("%s: item fd = %d, events = %x, revents = %x, rfd = %d, wfd = %d, efd = %d"),
 		     desctask(t),
@@ -1118,7 +1193,7 @@ run_tasks(struct pollfd items[], int numfds) {
 	    continue;
 	  } else {
 	    /* Debug: Log if recursive tasks are being skipped */
-	    if (TaskIsRecursive(t->status)) {
+	    if (debug_schedule && TaskIsRecursive(t->status)) {
 	      if ((t->status & Needs2Read) && !rfd) {
 	        Warnx(_("DEBUG run_tasks: SKIPPING recursive task %s - needs read but no rfd"), t->qname);
 	        continue;
@@ -1140,7 +1215,7 @@ run_tasks(struct pollfd items[], int numfds) {
 	}
 
 	/* Debug: Log before calling task_process for recursive tasks */
-	if (TaskIsRecursive(t->status)) {
+	if (debug_schedule && TaskIsRecursive(t->status)) {
 	  Warnx(_("DEBUG run_tasks: About to call task_process() for recursive task %s"), t->qname);
 	}
 
@@ -1305,7 +1380,9 @@ server_loop(INITIALTASK *initial_tasks, int serverfd) {
 	     (timeoutWanted<0)?"no"
 	     :(timeoutWanted==0)?"poll":"yes", timeoutWanted);
 #endif
+    if (loop_count <= 3) Warnx(_("DEBUG: About to call poll() with numfds=%d, timeout=%d"), numfds, timeoutWanted);
     rv = poll(items, numfds, timeoutWanted);
+    if (loop_count <= 3) Warnx(_("DEBUG: poll() returned rv=%d"), rv);
 
     if (rv < 0) {
       if (errno == EINTR) { continue; }
@@ -1474,9 +1551,16 @@ spawn_server(INITIALTASK *initial_tasks) {
   DebugX("enabled", 1, _("Cleaned up master structures - starting work"));
 #endif
 
-  sql_close(sql); /* Release the database connection held by the master */
+  /* Never run a database client destructor on a connection inherited across fork(). */
+  geoip_detach_after_fork(GeoIP);
+  sql_detach_after_fork(&sql);
 
   db_connect();
+  if (GeoIP) {
+    GeoIP->db = sql;
+  } else {
+    GeoIP = geoip_init(sql);
+  }
   Warnx(_("DEBUG: WORKER about to call server_loop()"));
 
   server_loop(initial_tasks, serverfd);
@@ -1664,6 +1748,17 @@ main(int argc, char **argv)
   cmdline(argc, argv);					/* Process command line */
   Warnx(_("DEBUG: main() after cmdline()"));
 
+  /* Load recursive ACL configuration if configured (CWE-284 mitigation) */
+  {
+    const char *acl_config = conf_get(&Conf, "recursive-acl", NULL);
+    if (acl_config && *acl_config) {
+      Warnx(_("Loading recursive ACL configuration: %s"), acl_config);
+      load_recursive_acl(acl_config);
+    } else {
+      /* Warning: No ACL means default-deny behavior (secure by default) */
+      Warnx(_("No recursive ACL configured - recursive queries will be denied by default (secure)"));
+    }
+  }
 
   /* Set hostname */
   gethostname(hostname, sizeof(hostname)-1);
@@ -1723,9 +1818,9 @@ main(int argc, char **argv)
   }
   Warnx(_("DEBUG: main() after GeoIP if/else block"));
 
-  /* Initialize in-memory zone storage (attach to existing shared memory created by mydns-xfer) */
-  Warnx(_("DEBUG: main() about to call memzone_init()"));
-  Memzone = memzone_init(0);  /* 0 = attach to existing, 1 = create new */
+  /* Initialize in-memory zone storage (always fresh to avoid stale pointers from prior runs) */
+  Warnx(_("DEBUG: main() about to call memzone_init() - creating new memzone"));
+  Memzone = memzone_init(1);  /* 1 = create new (shm_unlink + init) */
   Warnx(_("DEBUG: main() after memzone_init(), Memzone=%p"), Memzone);
   if (!Memzone) {
     Warnx(_("Memzone initialization failed - AXFR slave zones will not work"));
@@ -1739,6 +1834,15 @@ main(int argc, char **argv)
   }
   Warnx(_("DEBUG: main() after memzone section"));
 
+  /* Load zone-masters configuration for authoritative forwarding */
+  Warnx(_("DEBUG: main() about to load zone-masters.conf"));
+  load_zone_masters("/etc/mydns/zone-masters.conf");
+  Warnx(_("DEBUG: main() after load_zone_masters()"));
+
+  /* Pull AXFRs directly into the in-process memzone (no external mydns-xfer required) */
+  Warnx(_("DEBUG: main() about to prime memzone from AXFR"));
+  prime_memzone_from_axfr(sql);
+  Warnx(_("DEBUG: main() after prime_memzone_from_axfr()"));
 
   /* Initialize DNS caching/recursive resolver */
   Warnx(_("DEBUG: main() about to init DNS cache"));

@@ -26,6 +26,10 @@
 #define _GNU_SOURCE
 
 #include <config.h>
+#ifdef DEBUG_ENABLED
+#undef DEBUG_ENABLED
+#endif
+#define DEBUG_ENABLED 1
 
 /* <unistd.h> should be included before any preprocessor test
    of _POSIX_VERSION.  */
@@ -174,10 +178,12 @@ extern int strcoll ();
 #			define  SQL_VERSION_STR	"PostgreSQL"
 #		endif
 #endif	/* !PGSQL_VERSION */
-#else		/* !USE_PGSQL (MySQL) */
+#elif USE_MYSQL		/* MySQL */
 #	include <mysql.h>
 #	include <errmsg.h>
 #	define  SQL_VERSION_STR	"MySQL " MYSQL_SERVER_VERSION
+#else		/* No database */
+#	define  SQL_VERSION_STR	"No database (recursive resolver only)"
 #endif	/* !USE_PGSQL */
 
 
@@ -409,7 +415,7 @@ extern void		conf_set(MYDNS_CONFIG **, const char *, const char *, int);
 extern const char	*conf_get(MYDNS_CONFIG **, const char *, int *);
 extern void		conf_load(MYDNS_CONFIG **, const char *);
 
-#define MEMMAN 1
+#define MEMMAN 0
 
 #if MEMMAN == 0
 #define __ALLOCATE__(SIZE, THING, COUNT, ARENA) calloc(COUNT, SIZE)
@@ -502,17 +508,14 @@ extern MYDNS_CONFIG	*Conf;				/* Config file data */
 */
 extern const char	*progname;			/* The name of this program */
 extern int		err_verbose;			/* Should ERR_VERBOSE output anything? */
-#if DEBUG_ENABLED
 extern int		err_debug;			/* Should ERR_DEBUG output anything? */
-#endif
+extern int		debug_enabled;			/* Global DEBUG gate from config */
 extern FILE		*err_file;			/* Output to this file */
 
 extern void		error_reinit(void);
 extern void		error_init(const char *argv0, int facility);
-#if DEBUG_ENABLED
 extern void		Debug(const char *, ...) __printflike(1,2);
 extern void		DebugX(const char *, int, const char *, ...) __printflike(3,4);
-#endif
 extern void		Verbose(const char *, ...) __printflike(1,2);
 extern void		Notice(const char *, ...) __printflike(1,2);
 extern int		Warn(const char *, ...) __printflike(1,2);
@@ -524,9 +527,11 @@ extern void		Out_Of_Memory(void);
 #if USE_PGSQL
 extern int		WarnSQL(PGconn *, const char *, ...) __printflike(2,3);
 extern void		ErrSQL(PGconn *, const char *, ...) __printflike(2,3);
-#else
+#elif USE_MYSQL
 extern int		WarnSQL(MYSQL *, const char *, ...) __printflike(2,3);
 extern void		ErrSQL(MYSQL *, const char *, ...) __printflike(2,3);
+#else
+/* No database functions when compiled without MySQL/PostgreSQL */
 #endif
 
 #if !HAVE_DECL_STRSEP
@@ -538,8 +543,7 @@ extern int		inet_pton(int, const char *, void *);
 #endif
 
 #if !HAVE_INET_NTOP
-extern const char *sql_errmsg(MYSQL *);
-*inet_ntop(int, const void *, char *, unsigned int);
+extern const char *inet_ntop(int, const void *, char *, unsigned int);
 #endif
 
 

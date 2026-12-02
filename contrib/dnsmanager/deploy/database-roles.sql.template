@@ -1,0 +1,18 @@
+-- Provision host-local users with independently generated secrets. Substitute
+-- identifiers/secrets on the protected controller; never commit rendered SQL.
+SET SESSION sql_log_bin=0;
+CREATE USER IF NOT EXISTS 'dnsmanager_worker'@'localhost' IDENTIFIED BY '<worker-secret>';
+GRANT SELECT ON did.* TO 'dnsmanager_worker'@'localhost';
+
+CREATE USER IF NOT EXISTS 'dnsmanager_publisher'@'localhost' IDENTIFIED BY '<publisher-secret>';
+GRANT SELECT ON did.* TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, DELETE ON did.dnssec_signatures TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, DELETE ON did.dnssec_nsec TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, DELETE ON did.dnssec_nsec3 TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, DELETE ON did.dnssec_wire_records TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, UPDATE ON did.dnssec_projection_jobs TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT, UPDATE ON did.dnssec_projection_zones TO 'dnsmanager_publisher'@'localhost';
+GRANT UPDATE (signature_count,last_signed,last_nsec_generated) ON did.dnssec_config TO 'dnsmanager_publisher'@'localhost';
+GRANT UPDATE (status,error_message,last_attempt,completed_at) ON did.dnssec_signing_queue TO 'dnsmanager_publisher'@'localhost';
+GRANT INSERT ON did.dnssec_log TO 'dnsmanager_publisher'@'localhost';
+GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'dnsmanager_publisher'@'localhost';

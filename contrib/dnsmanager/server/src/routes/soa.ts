@@ -1,13 +1,15 @@
+import type { AuthenticatedRequest } from "../types.js";
 import { Router } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware.js";
 import { query, execute } from "../db.js";
 import { logAction } from "../auth.js";
 import { cloudflareCreateZone } from "../cloudflare.js";
-import { exec } from "child_process";
+import { buildInClause, canAccessSoaZone, getZoneAccess } from "../zoneAccess.js";
+import { execFile } from "child_process";
 import { promisify } from "util";
 
-const execAsync = promisify(exec);
+const execAsync = promisify(execFile);
 const router = Router();
 
 /**
@@ -15,7 +17,7 @@ const router = Router();
  */
 async function triggerNotify(origin: string): Promise<void> {
   try {
-    const { stdout, stderr } = await execAsync(`mydnsnotify ${origin}`, { timeout: 10000 });
+    const { stdout, stderr } = await execAsync("mydnsnotify", ["--conf=/etc/multitel/dnsmanager-notify.conf", origin], { timeout: 10000 });
     console.log(`NOTIFY triggered for ${origin}: ${stdout.trim()}`);
   } catch (error: any) {
     // Log but don't fail the operation
@@ -40,7 +42,7 @@ const upsertSchema = z.object({
 
 router.use(authenticate);
 
-router.get("/", async (req, res) => {
+router.get("/", async (req: AuthenticatedRequest, res) => {
   const limit = Math.min(Number(req.query.limit) || 50, 200);
   const offset = Number(req.query.offset) || 0;
   const search = typeof req.query.search === "string" ? `%${req.query.search}%` : null;
@@ -49,6 +51,32 @@ router.get("/", async (req, res) => {
   if (search) {
     sql += " AND origin LIKE ?";
     params.push(search);
+  }
+  const access = await getZoneAccess(req.user!.id, req.user!.role);
+  if (!access.allowAll && !access.soaAll) {
+    const accessParams: unknown[] = [];
+    const accessFilters: string[] = [];
+    const directClause = buildInClause("id", access.soaIds, accessParams);
+    if (directClause) {
+      accessFilters.push(directClause);
+    }
+    if (access.accountIds.length) {
+      const accountClause = buildInClause("account_id", access.accountIds, accessParams);
+      if (accountClause) {
+        accessFilters.push(accountClause);
+      }
+      const assignmentClause = buildInClause("account_id", access.accountIds, accessParams);
+      if (assignmentClause) {
+        accessFilters.push(
+          `id IN (SELECT zone_id FROM dnsmanager_zone_assignments WHERE zone_type = 'soa' AND ${assignmentClause} AND can_view = 1)`
+        );
+      }
+    }
+    if (!accessFilters.length) {
+      return res.json([]);
+    }
+    sql += ` AND (${accessFilters.join(" OR ")})`;
+    params.push(...accessParams);
   }
   sql += " ORDER BY origin ASC LIMIT ? OFFSET ?";
   params.push(limit, offset);
@@ -153,6 +181,13 @@ router.post("/", async (req: any, res) => {
 });
 
 router.put("/:id", async (req: any, res) => {
+  const zoneId = Number(req.params.id);
+  if (!Number.isInteger(zoneId)) {
+    return res.status(400).json({ message: "Invalid zone id" });
+  }
+  if (!(await canAccessSoaZone(req.user.id, req.user.role, zoneId))) {
+    return res.status(403).json({ message: "Access denied" });
+  }
   const parsed = upsertSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ message: "Invalid payload", issues: parsed.error.issues });
@@ -167,12 +202,12 @@ router.put("/:id", async (req: any, res) => {
   const userAgent = req.headers["user-agent"] || "unknown";
 
   // Get the origin before update for logging
-  const [rows] = await query<{ origin: string }>("SELECT origin FROM soa WHERE id = ?", [req.params.id]);
+  const [rows] = await query<{ origin: string }>("SELECT origin FROM soa WHERE id = ?", [zoneId]);
   const origin = rows.length > 0 ? rows[0].origin : `ID ${req.params.id}`;
 
   const setClause = fields.map((key) => `${key} = ?`).join(", ");
   const values = fields.map((key) => (updates as any)[key]);
-  values.push(req.params.id);
+  values.push(zoneId);
   await execute(`UPDATE soa SET ${setClause} WHERE id = ?`, values);
 
   await logAction(
@@ -182,7 +217,7 @@ router.put("/:id", async (req: any, res) => {
     ipAddress,
     userAgent,
     "soa",
-    Number(req.params.id)
+    zoneId
   );
 
   // Trigger NOTIFY to slaves
@@ -192,25 +227,32 @@ router.put("/:id", async (req: any, res) => {
 });
 
 router.delete("/:id", async (req: any, res) => {
+  const zoneId = Number(req.params.id);
+  if (!Number.isInteger(zoneId)) {
+    return res.status(400).json({ message: "Invalid zone id" });
+  }
+  if (!(await canAccessSoaZone(req.user.id, req.user.role, zoneId))) {
+    return res.status(403).json({ message: "Access denied" });
+  }
   const ipAddress = req.socket.remoteAddress || "unknown";
   const userAgent = req.headers["user-agent"] || "unknown";
 
   // Get the origin before soft delete for logging
-  const [rows] = await query<{ origin: string }>("SELECT origin FROM soa WHERE id = ?", [req.params.id]);
+  const [rows] = await query<{ origin: string }>("SELECT origin FROM soa WHERE id = ?", [zoneId]);
   const origin = rows.length > 0 ? rows[0].origin : `ID ${req.params.id}`;
 
   // Count associated RR records
   const [rrRows] = await query<{ count: number }>(
     "SELECT COUNT(*) as count FROM rr WHERE zone = ? AND deleted_at IS NULL",
-    [req.params.id]
+    [zoneId]
   );
   const rrCount = rrRows[0]?.count || 0;
 
   // Soft delete the SOA record
-  await execute("UPDATE soa SET deleted_at = NOW() WHERE id = ?", [req.params.id]);
+  await execute("UPDATE soa SET deleted_at = NOW() WHERE id = ?", [zoneId]);
 
   // Soft delete all associated RR records
-  await execute("UPDATE rr SET deleted_at = NOW() WHERE zone = ? AND deleted_at IS NULL", [req.params.id]);
+  await execute("UPDATE rr SET deleted_at = NOW() WHERE zone = ? AND deleted_at IS NULL", [zoneId]);
 
   await logAction(
     req.user.id,
@@ -219,7 +261,7 @@ router.delete("/:id", async (req: any, res) => {
     ipAddress,
     userAgent,
     "soa",
-    Number(req.params.id)
+    zoneId
   );
 
   // Trigger NOTIFY to slaves (best effort - zone is being deleted)
@@ -235,6 +277,12 @@ const copyToCloudflareSchema = z.object({
 
 router.post("/:id/copy-to-cloudflare", async (req: any, res) => {
   const soaId = Number(req.params.id);
+  if (!Number.isInteger(soaId)) {
+    return res.status(400).json({ message: "Invalid zone id" });
+  }
+  if (!(await canAccessSoaZone(req.user.id, req.user.role, soaId))) {
+    return res.status(403).json({ message: "Access denied" });
+  }
   const parsed = copyToCloudflareSchema.safeParse(req.body);
 
   if (!parsed.success) {

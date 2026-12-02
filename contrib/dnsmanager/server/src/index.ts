@@ -17,7 +17,7 @@ import aclRoutes from "./routes/acl.js";
 import userCloudflareRoutes from "./routes/userCloudflare.js";
 import zoneAclsRoutes from "./routes/zoneAcls.js";
 import { getActiveHost } from "./db.js";
-import { startWorker, stopWorker } from "./dnssec-worker.js";
+import { getPool } from "./db.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
@@ -31,6 +31,17 @@ app.get("/api/health", (_req, res) => {
     status: "ok",
     activeHost: getActiveHost(),
   });
+});
+
+// Readiness must exercise the same database transport used by API requests.
+app.get("/api/ready", async (_req, res) => {
+  try {
+    const pool = await getPool();
+    await pool.query("SELECT 1");
+    res.json({ status: "ok" });
+  } catch {
+    res.status(503).json({ status: "unavailable" });
+  }
 });
 
 app.use("/api/auth", authRoutes);
@@ -57,21 +68,15 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 
 app.listen(PORT, () => {
   console.log(`DNS Manager API listening on http://localhost:${PORT}`);
-
-  // Start DNSSEC signing worker
-  console.log("Starting DNSSEC signing worker...");
-  startWorker(30000); // Check queue every 30 seconds
 });
 
 // Graceful shutdown
 process.on('SIGINT', () => {
   console.log("\nReceived SIGINT, shutting down gracefully...");
-  stopWorker();
   process.exit(0);
 });
 
 process.on('SIGTERM', () => {
   console.log("\nReceived SIGTERM, shutting down gracefully...");
-  stopWorker();
   process.exit(0);
 });

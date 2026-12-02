@@ -140,7 +140,7 @@ notify_write(TASK *t) {
   snprintf(tsig_query, sizeof(tsig_query),
            "SELECT name, algorithm, secret FROM tsig_keys WHERE enabled=1 AND allow_notify=1 LIMIT 1");
 
-  if ((tsig_res = sql_query(sql, tsig_query, NULL))) {
+  if ((tsig_res = sql_query(sql, tsig_query, 0))) {
     if ((tsig_row = sql_getrow(tsig_res, NULL))) {
       tsig_key = tsig_key_create(tsig_row[0], tsig_row[1], tsig_row[2]);
       if (tsig_key) {

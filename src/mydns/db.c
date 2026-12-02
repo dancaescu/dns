@@ -29,6 +29,11 @@
 **************************************************************************************************/
 void
 db_connect(void) {
+#if !USE_MYSQL && !USE_PGSQL
+  /* Compiled without database support - run in recursive-only mode */
+  Warnx(_("Running in recursive-only mode (no database support compiled)"));
+  return;
+#else
   const char *no_database;
   const char *host_values[SQL_MAX_DB_HOSTS];
   const char *hosts[SQL_MAX_DB_HOSTS];
@@ -83,6 +88,7 @@ db_connect(void) {
   sql_open(user, password, primary_host, database);
 
   Warnx(_("DEBUG: db_connect() EXIT after sql_open"));
+#endif
 }
 /*--- db_connect() ------------------------------------------------------------------------------*/
 

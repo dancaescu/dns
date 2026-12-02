@@ -189,12 +189,12 @@ router.get('/zones-to-sync', requireAuth, async (req: Request, res: Response) =>
     const userId = (req as any).session.userId;
     const isSuperuser = (req as any).session.role === 'superadmin';
 
-    let query: string;
+    let querySql: string;
     let params: any[];
 
     if (isSuperuser) {
       // Superadmin: all zones with use_proxy_ips=1
-      query = `
+      querySql = `
         SELECT
           cz.zone_id,
           cz.zone_name,
@@ -208,7 +208,7 @@ router.get('/zones-to-sync', requireAuth, async (req: Request, res: Response) =>
       params = [];
     } else {
       // Regular user: only their zones with use_proxy_ips=1
-      query = `
+      querySql = `
         SELECT
           cz.zone_id,
           cz.zone_name,
@@ -224,7 +224,7 @@ router.get('/zones-to-sync', requireAuth, async (req: Request, res: Response) =>
       params = [userId];
     }
 
-    const [rows] = await query(query, params);
+    const [rows] = await query(querySql, params);
     res.json(rows);
 
   } catch (error: any) {

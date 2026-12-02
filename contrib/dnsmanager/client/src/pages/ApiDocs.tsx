@@ -10,11 +10,20 @@ interface User {
   role: "superadmin" | "account_admin" | "user";
 }
 
-export default function ApiDocs({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+export default function ApiDocs({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   return (
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       breadcrumbs={[{ label: "API Documentation" }]}
     >
       <div className="mx-auto max-w-7xl space-y-6">

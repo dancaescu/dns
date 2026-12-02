@@ -110,24 +110,54 @@ export default function App() {
     setUser(null);
   };
 
+  const handleImpersonate = (newToken: string, newUser: User) => {
+    setToken(newToken);
+    setAuthToken(newToken);
+    setUser(newUser);
+  };
+
   return (
     <Routes>
-      <Route path="/" element={<Dashboard onLogout={handleLogout} user={user} />} />
-      <Route path="/cloudflare/zones/:zoneId" element={<CloudflareZonePage onLogout={handleLogout} user={user} />} />
-      <Route path="/api-docs" element={<ApiDocs onLogout={handleLogout} user={user} />} />
-      <Route path="/api-tokens" element={<ApiTokensPage onLogout={handleLogout} user={user} />} />
-      <Route path="/my-settings" element={<UserSettings user={user} onLogout={handleLogout} />} />
-      <Route path="/geosensors" element={<GeoSensors user={user} onLogout={handleLogout} />} />
-      <Route path="/dnssec" element={<DNSSECManagement user={user} onLogout={handleLogout} />} />
+      <Route path="/" element={<Dashboard onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />} />
+      <Route
+        path="/cloudflare/zones/:zoneId"
+        element={<CloudflareZonePage onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />}
+      />
+      <Route path="/api-docs" element={<ApiDocs onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />} />
+      <Route
+        path="/api-tokens"
+        element={<ApiTokensPage onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />}
+      />
+      <Route
+        path="/my-settings"
+        element={<UserSettings user={user} onLogout={handleLogout} onImpersonate={handleImpersonate} />}
+      />
+      <Route
+        path="/geosensors"
+        element={<GeoSensors user={user} onLogout={handleLogout} onImpersonate={handleImpersonate} />}
+      />
+      <Route
+        path="/dnssec"
+        element={<DNSSECManagement user={user} onLogout={handleLogout} onImpersonate={handleImpersonate} />}
+      />
       {user?.role === "superadmin" && (
         <>
-          <Route path="/users" element={<UserManagement onLogout={handleLogout} user={user} />} />
-          <Route path="/settings" element={<Settings onLogout={handleLogout} user={user} />} />
-          <Route path="/acl" element={<ACLManagement onLogout={handleLogout} user={user} />} />
+          <Route
+            path="/users"
+            element={<UserManagement onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />}
+          />
+          <Route
+            path="/settings"
+            element={<Settings onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />}
+          />
+          <Route
+            path="/acl"
+            element={<ACLManagement onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />}
+          />
         </>
       )}
       {user?.role === "account_admin" && (
-        <Route path="/users" element={<UserManagement onLogout={handleLogout} user={user} />} />
+        <Route path="/users" element={<UserManagement onLogout={handleLogout} user={user} onImpersonate={handleImpersonate} />} />
       )}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

@@ -20,8 +20,11 @@
 
 #include "mydns.h"
 
-#if !USE_PGSQL
+#if USE_MYSQL
 #include <mysql/errmsg.h>
+#include <mysql.h>
+#else
+#include "mysql_stubs.h"
 #endif
 
 SQL *sql;						/* Global SQL connection information */
@@ -259,9 +262,30 @@ static SQL *
 mysql_connect_candidates(const char *user, const char *password,
 			 const char *database, const char *preferred,
 			 int *used_index, char **used_host) {
+  static int mysql_lib_initialized = 0;
+  static pid_t mysql_thread_init_pid = 0;
   mysql_candidate_t candidates[MYSQL_MAX_HOSTS + 1];
   size_t candidate_count = mysql_prepare_candidates(preferred, candidates);
   size_t i;
+
+  if (!mysql_lib_initialized) {
+    if (mysql_library_init(0, NULL, NULL) == 0) {
+      mysql_lib_initialized = 1;
+    } else {
+      Err(_("Unable to initialize MySQL client library"));
+      return NULL;
+    }
+  }
+
+#if USE_MYSQL
+  if (mysql_thread_init_pid != getpid()) {
+    if (mysql_thread_init() != 0) {
+      Err(_("Unable to initialize MySQL thread state"));
+      return NULL;
+    }
+    mysql_thread_init_pid = getpid();
+  }
+#endif
 
   if (used_index)
     *used_index = -1;
@@ -280,8 +304,8 @@ mysql_connect_candidates(const char *user, const char *password,
     if (!hostbuf)
       hostbuf = connect_host ? STRDUP(connect_host) : NULL;
 
-    conn = ALLOCATE(sizeof(*conn), MYSQL);
-    if (!mysql_init(conn)) {
+    conn = mysql_init(NULL);
+    if (!conn) {
       Err(_("Unable to allocate MySQL data structure"));
     }
 #if MYSQL_VERSION_ID > 32349
@@ -318,6 +342,7 @@ mysql_connect_candidates(const char *user, const char *password,
 #if !USE_PGSQL
 static int
 mysql_should_retry(unsigned int errcode) {
+#if USE_MYSQL
   switch (errcode) {
   case CR_SERVER_GONE_ERROR:
   case CR_SERVER_LOST:
@@ -328,6 +353,10 @@ mysql_should_retry(unsigned int errcode) {
   default:
     return 0;
   }
+#else
+  (void)errcode;
+  return 0;
+#endif
 }
 
 static int
@@ -416,12 +445,11 @@ sql_open(const char *user, const char *password, const char *host, const char *d
     }
 
     sql = new_sql;
-    mysql_remember_success(used_index);
+    if (mysql_host_policy == MYSQL_HOST_POLICY_LEAST_USED)
+      mysql_remember_success(used_index);
     RELEASE(_sql_host);
     if (used_host)
       _sql_host = used_host;
-    else if (host && *host)
-      _sql_host = STRDUP(host);
     else
       _sql_host = STRDUP("localhost");
   }
@@ -433,6 +461,35 @@ sql_open(const char *user, const char *password, const char *host, const char *d
 #endif
 }
 /*--- sql_open() --------------------------------------------------------------------------------*/
+
+#if !USE_PGSQL
+SQL *
+sql_open_new(void) {
+  SQL *new_sql = NULL;
+  char *used_host = NULL;
+  int used_index = -1;
+
+  if (!_sql_user || !_sql_database) {
+    return NULL;
+  }
+
+  new_sql = mysql_connect_candidates(_sql_user, _sql_password, _sql_database,
+				     _sql_host, &used_index, &used_host);
+  if (!new_sql) {
+    return NULL;
+  }
+
+  if (mysql_host_policy == MYSQL_HOST_POLICY_LEAST_USED) {
+    mysql_remember_success(used_index);
+  }
+
+  if (used_host) {
+    RELEASE(used_host);
+  }
+
+  return new_sql;
+}
+#endif
 
 
 /**************************************************************************************************
@@ -602,10 +659,38 @@ _sql_close(SQL *sqlConn) {
   PQfinish(sqlConn);
 #else
   mysql_close(sqlConn);
-  RELEASE(sqlConn);
 #endif
 }
 /*--- _sql_close() ------------------------------------------------------------------------------*/
+
+
+/**************************************************************************************************
+	SQL_DETACH_AFTER_FORK
+	Detach a child process from an inherited database connection without running the client-library
+	destructor.  mysql_close()/PQfinish() can write a protocol shutdown to the socket shared with the
+	parent after fork(), invalidating the parent's live session.  The copied client allocation is
+	intentionally left for the short-lived child process to reclaim on exit.
+**************************************************************************************************/
+void
+sql_detach_after_fork(SQL **sqlConnPtr) {
+  SQL *inherited;
+  int fd = -1;
+
+  if (!sqlConnPtr || !(inherited = *sqlConnPtr))
+    return;
+
+  *sqlConnPtr = NULL;
+
+#if USE_PGSQL
+  fd = PQsocket(inherited);
+#elif USE_MYSQL
+  fd = (int)inherited->net.fd;
+#endif
+
+  if (fd >= 0)
+    close(fd);
+}
+/*--- sql_detach_after_fork() ------------------------------------------------------------------*/
 
 
 /**************************************************************************************************
@@ -614,6 +699,16 @@ _sql_close(SQL *sqlConn) {
 **************************************************************************************************/
 int
 sql_nrquery(SQL *sqlConn, const char *query, size_t querylen) {
+  /* If sqlConn is NULL or points to global sql, use global sql directly */
+  if (!sqlConn || sqlConn == sql) {
+    sqlConn = sql;
+  }
+
+  if (!sqlConn || !query)
+    return (-1);
+  if (!querylen)
+    querylen = strlen(query);
+
 #if USE_PGSQL
   ExecStatusType q_rv = PGRES_COMMAND_OK;
   PGresult *result = NULL;
@@ -636,10 +731,12 @@ retry:
     unsigned int errcode = mysql_errno(sqlConn);
     if (!retried && mysql_should_retry(errcode) && sql_retry_connection(&sqlConn)) {
       retried = 1;
+      /* After reconnection, use the new global sql pointer */
+      sqlConn = sql;
       goto retry;
     }
-    if (mysql_error(sql)[0] != '\0')
-      WarnSQL(sql, _("%s: error during query"), mysql_error(sql));
+    if (mysql_error(sqlConn)[0] != '\0')
+      WarnSQL(sqlConn, _("%s: error during query"), mysql_error(sqlConn));
     return (-1);
   }
 #endif
@@ -659,6 +756,16 @@ sql_query(SQL *sqlConn, const char *query, size_t querylen) {
 #if !USE_PGSQL
   int retried = 0;
 #endif
+
+  /* If sqlConn is NULL or points to global sql, use global sql directly */
+  if (!sqlConn || sqlConn == sql) {
+    sqlConn = sql;
+  }
+
+  if (!sqlConn || !query)
+    return (NULL);
+  if (!querylen)
+    querylen = strlen(query);
 
 #if USE_PGSQL
   ExecStatusType q_rv = PGRES_COMMAND_OK;
@@ -690,10 +797,12 @@ retry:
     unsigned int errcode = mysql_errno(sqlConn);
     if (!retried && mysql_should_retry(errcode) && sql_retry_connection(&sqlConn)) {
       retried = 1;
+      /* After reconnection, use the new global sql pointer */
+      sqlConn = sql;
       goto retry;
     }
-    if (mysql_error(sql)[0] != '\0')
-      WarnSQL(sql, _("%s: error during query"), mysql_error(sql));
+    if (mysql_error(sqlConn)[0] != '\0')
+      WarnSQL(sqlConn, _("%s: error during query"), mysql_error(sqlConn));
     return (NULL);
   }
 #endif
@@ -797,10 +906,13 @@ sql_getrow(SQL_RES *res, unsigned long **lengths) {
   if (lengths) *lengths = res->current_length;
   res->current_tuple++;
   return (res->current_row);
-#else
+#elif USE_MYSQL
   SQL_ROW row = mysql_fetch_row(res);
   if (lengths) *lengths = mysql_fetch_lengths(res);
   return row;
+#else
+  /* No database - return NULL */
+  return NULL;
 #endif
 }
 /*--- sql_getrow() ------------------------------------------------------------------------------*/
@@ -812,13 +924,31 @@ sql_getrow(SQL_RES *res, unsigned long **lengths) {
 **************************************************************************************************/
 char *
 sql_escstr2(SQL *sqlConn, char *src, size_t srclen) {
-  char *dest = ALLOCATE(srclen*2+1, char[]);
+  char *dest;
   size_t reslen;
+
+  if (!sqlConn || !src || srclen > (SIZE_MAX - 1) / 2)
+    return NULL;
+
+  dest = ALLOCATE(srclen*2+1, char[]);
 #if USE_PGSQL
   int errcode = 0;
   reslen =   PQescapeStringConn(sqlConn, dest, src, srclen, &errcode);
-#else
+  if (errcode) {
+    RELEASE(dest);
+    return NULL;
+  }
+#elif USE_MYSQL
   reslen = mysql_real_escape_string(sqlConn, dest, src, srclen);
+  if (reslen == (size_t)-1) {
+    RELEASE(dest);
+    return NULL;
+  }
+#else
+  /* No database - simple copy without escaping */
+  memcpy(dest, src, srclen);
+  dest[srclen] = '\0';
+  reslen = srclen;
 #endif
   dest = REALLOCATE(dest, reslen+1, char[]);
   return dest;

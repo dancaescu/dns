@@ -285,16 +285,22 @@ load_tsig_key_for_ixfr(TASK *t, const char *key_name) {
   SQL_RES *res = NULL;
   SQL_ROW row = NULL;
   char *query = NULL;
+  char *escaped_key_name = NULL;
   size_t querylen = 0;
   tsig_key_t *key = NULL;
 
   if (!key_name || !strlen(key_name))
     return NULL;
 
+  escaped_key_name = sql_escstr(sql, (char *)key_name);
+  if (!escaped_key_name)
+    return NULL;
+
   /* Query tsig_keys table */
   querylen = sql_build_query(&query,
     "SELECT name, algorithm, secret FROM tsig_keys WHERE name='%s' AND enabled=TRUE",
-    key_name);
+    escaped_key_name);
+  RELEASE(escaped_key_name);
 
 #if DEBUG_ENABLED && DEBUG_IXFR
   DebugX("ixfr", 1, _("%s: TSIG KEY LOOKUP: %s"), desctask(t), query);

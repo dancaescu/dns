@@ -132,7 +132,6 @@ export async function createSession(
  * Get session by token
  */
 export async function getSession(sessionToken: string): Promise<SessionData | null> {
-  console.log("[getSession] Checking token:", sessionToken?.substring(0, 20) + "...");
   const [rows] = await query<{
     user_id: number;
     username: string;
@@ -217,6 +216,20 @@ export async function getActiveSessions() {
 /**
  * Log an action to audit trail
  */
+type LogActionParams = {
+  userId: number | null;
+  action: string;
+  description: string;
+  ipAddress?: string;
+  userAgent?: string;
+  resourceType?: string;
+  resourceId?: number;
+  metadata?: any;
+  accountId?: number;
+  target?: string;
+};
+
+export async function logAction(params: LogActionParams): Promise<void>;
 export async function logAction(
   userId: number | null,
   actionType: string,
@@ -226,20 +239,66 @@ export async function logAction(
   resourceType?: string,
   resourceId?: number,
   metadata?: any
+): Promise<void>;
+export async function logAction(
+  userIdOrParams: number | null | LogActionParams,
+  actionType?: string,
+  description?: string,
+  ipAddress?: string,
+  userAgent?: string,
+  resourceType?: string,
+  resourceId?: number,
+  metadata?: any
 ): Promise<void> {
+  let userId: number | null;
+  let action: string;
+  let desc: string;
+  let ip: string;
+  let agent: string;
+  let resType: string | null;
+  let resId: number | null;
+  let meta: any;
+
+  if (typeof userIdOrParams === "object" && userIdOrParams !== null) {
+    const params = userIdOrParams;
+    userId = params.userId ?? null;
+    action = params.action;
+    desc = params.description ?? "";
+    ip = params.ipAddress ?? "unknown";
+    agent = params.userAgent ?? "unknown";
+    resType = params.resourceType ?? params.target ?? null;
+    resId = params.resourceId ?? null;
+    meta = params.metadata ?? null;
+    if (params.accountId !== undefined) {
+      meta = { ...(meta || {}), accountId: params.accountId };
+    }
+    if (params.target && !params.resourceType) {
+      meta = { ...(meta || {}), target: params.target };
+    }
+  } else {
+    userId = userIdOrParams ?? null;
+    action = actionType || "other";
+    desc = description || "";
+    ip = ipAddress || "unknown";
+    agent = userAgent || "unknown";
+    resType = resourceType ?? null;
+    resId = resourceId ?? null;
+    meta = metadata ?? null;
+  }
+
   await execute(
     `INSERT INTO dnsmanager_logs
      (user_id, action_type, resource_type, resource_id, description, metadata, ip_address, user_agent)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       userId,
-      actionType,
-      resourceType || null,
-      resourceId || null,
-      description,
-      metadata ? JSON.stringify(metadata) : null,
-      ipAddress,
-      userAgent,
+      action,
+      resType,
+      resId,
+      desc,
+      meta ? JSON.stringify(meta) : null,
+      ip,
+      agent,
     ]
   );
 }

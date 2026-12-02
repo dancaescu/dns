@@ -23,6 +23,11 @@
 #ifndef _MYDNS_H
 #define _MYDNS_H
 
+#ifdef DEBUG_ENABLED
+#undef DEBUG_ENABLED
+#endif
+#define DEBUG_ENABLED 1
+
 #include "mydnsutil.h"
 #include "bits.h"
 #include "header.h"
@@ -92,6 +97,7 @@ typedef struct {
   int consecutive_failures;    /* Count of consecutive failures */
   time_t last_failure;         /* Timestamp of last failure */
   time_t last_success;         /* Timestamp of last success */
+  int unhealthy_logged;        /* 1 if we've already logged the unhealthy transition */
 } recursive_server_t;
 
 extern recursive_server_t *recursive_servers;  /* Array of recursive servers */
@@ -101,7 +107,6 @@ extern int recursive_server_current;           /* Current round-robin index */
 #define RECURSIVE_MAX_FAILURES 3        /* Mark unhealthy after N failures */
 #define RECURSIVE_RETRY_TIMEOUT 60      /* Retry unhealthy servers after N seconds */
 
-#if DEBUG_ENABLED
 extern int		debug_enabled;
 
 extern int		debug_all;
@@ -138,7 +143,8 @@ extern int		debug_tcp;
 extern int		debug_udp;
 extern int		debug_update;
 extern int		debug_update_sql;
-#endif
+
+extern int		debug_schedule;		/* Verbose scheduler logging */
 
 #if HAVE_IPV6
 extern struct sockaddr_in6	recursive_sa6;	/* Recursive server (IPv6) */
@@ -158,6 +164,8 @@ extern char *mydns_cf_soa_table_name;
 extern char *mydns_cf_rr_table_name;
 extern char *mydns_cf_default_ns;
 extern char *mydns_cf_default_mbox;
+extern char **mydns_cf_default_ns_list;
+extern int mydns_cf_default_ns_count;
 extern int mydns_cf_enabled;
 
 void mydns_set_cf_soa_table_name(const char *name);
@@ -210,11 +218,11 @@ extern int mydns_rr_use_serial;
 
 /* NOTE: `type' is listed at the end so that we can possibly set the value of `aux' for
 	convenience based on the RR type; for example, an `A' record might store the IP in `aux'. */
-#define	MYDNS_SOA_NUMFIELDS	10
+#define	MYDNS_SOA_NUMFIELDS	11
 #ifdef DN_COLUMN_NAMES
-#	define	MYDNS_SOA_FIELDS	"zone_id,CONCAT(origin,\".\"),\"ns\",CONCAT(owner,\".\"),serial,refresh,retry,expire,min_ttl,min_ttl"
+#	define	MYDNS_SOA_FIELDS	"zone_id,CONCAT(origin,\".\"),\"ns\",CONCAT(owner,\".\"),serial,refresh,retry,expire,min_ttl,min_ttl,use_geoip"
 #else
-#	define	MYDNS_SOA_FIELDS	"id,origin,ns,mbox,serial,refresh,retry,expire,minimum,ttl"
+#	define	MYDNS_SOA_FIELDS	"id,origin,ns,mbox,serial,refresh,retry,expire,minimum,ttl,use_geoip"
 #endif
 
 #define	MYDNS_RR_NUMFIELDS	7
@@ -229,7 +237,8 @@ extern int mydns_rr_use_serial;
 
 /* Size ranges for various bits of DNS data */
 #define	DNS_MAXPACKETLEN_TCP		65536		/* Use 64k for TCP */
-#define	DNS_MAXPACKETLEN_UDP		4096		/* EDNS0: Support larger UDP responses (4096 bytes) */
+/* EDNS0: Support larger UDP responses (4096) for DNSSEC/large RRsets */
+#define	DNS_MAXPACKETLEN_UDP		4096
 #define	DNS_MAXNAMELEN			255		/* RFC1035: "255 octets or less" */
 #define	DNS_MAXESC			DNS_MAXNAMELEN + DNS_MAXNAMELEN + 1
 #define	DNS_MAXLABELLEN			63		/* RFC1035: "63 octets or less" */
@@ -484,6 +493,7 @@ typedef struct _mydns_soa				/* `soa' table data (zones of authority) */
 	uint32_t		expire;
 	uint32_t		minimum;
 	uint32_t		ttl;
+	uint32_t		use_geoip;
         /* This field is used to specify if the zone is to be auto-recursive */
         uint32_t                recursive;
 
@@ -506,8 +516,10 @@ typedef struct _mydns_rr {				/* `rr' table data (resource records) */
   char			*active;
 #if USE_PGSQL
   timestamp		*stamp;
-#else
+#elif USE_MYSQL
   MYSQL_TIME		*stamp;
+#else
+  void			*stamp;  /* No database - placeholder */
 #endif
   uint32_t		serial;
 
@@ -533,6 +545,11 @@ extern void *__mydns_rr_assert_pointer(void *, const char *, const char *, int);
 #define MYDNS_RR_DATA(__rrp)			MYDNS_RR_DATA_VALUE(__rrp)
 #define MYDNS_RR_DATA_LENGTH(__rrp)		((__rrp)->_data.len)
 
+/* Include MySQL stubs BEFORE typedef section for database-free compilation */
+#if !USE_MYSQL && !USE_PGSQL
+#include "mysql_stubs.h"
+#endif
+
 /* sql.c */
 #if USE_PGSQL
 typedef PGconn SQL;
@@ -545,10 +562,15 @@ typedef struct _sql_res {
 	SQL_ROW		current_row;
   	unsigned long	*current_length;
 } SQL_RES;
-#else
+#elif USE_MYSQL
 typedef MYSQL SQL;
 typedef MYSQL_RES SQL_RES;
 typedef MYSQL_ROW SQL_ROW;
+#else
+/* No database - placeholder types (mysql_stubs.h already included above) */
+typedef void SQL;
+typedef void SQL_RES;
+typedef char ** SQL_ROW;
 #endif
 
 
@@ -573,8 +595,10 @@ extern MYDNS_RR		*mydns_rr_build(uint32_t, uint32_t, dns_qtype_t, dns_class_t, u
 					char *active,
 #if USE_PGSQL
 					timestamp *stamp,
-#else
+#elif USE_MYSQL
 					MYSQL_TIME *stamp,
+#else
+					void *stamp,  /* No database - placeholder */
 #endif
 					uint32_t, char *, char *,  uint16_t, const char *);
 extern MYDNS_RR		*mydns_rr_parse(SQL_ROW, unsigned long *, const char *);
@@ -620,7 +644,11 @@ extern void		_mydns_soa_free(MYDNS_SOA *);
 extern SQL		*sql;
 extern void		sql_open(const char *user, const char *password, const char *host, const char *database);
 extern void		sql_reopen(void);
+extern void		sql_detach_after_fork(SQL **);
 extern void		_sql_close(SQL *);
+#if !USE_PGSQL
+extern SQL *		sql_open_new(void);
+#endif
 #define			sql_close(p) if ((p)) _sql_close((p)), (p) = NULL
 /* Allow up to four SQL hosts to be configured */
 #define			SQL_MAX_DB_HOSTS	4

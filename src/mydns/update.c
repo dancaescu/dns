@@ -182,16 +182,22 @@ load_tsig_key_for_zone(TASK *t, const char *key_name) {
   SQL_RES *res = NULL;
   SQL_ROW row = NULL;
   char *query = NULL;
+  char *escaped_key_name = NULL;
   size_t querylen = 0;
   tsig_key_t *key = NULL;
 
   if (!key_name || !strlen(key_name))
     return NULL;
 
+  escaped_key_name = sql_escstr(sql, (char *)key_name);
+  if (!escaped_key_name)
+    return NULL;
+
   /* Query tsig_keys table */
   querylen = sql_build_query(&query,
     "SELECT name, algorithm, secret FROM tsig_keys WHERE name='%s' AND enabled=TRUE",
-    key_name);
+    escaped_key_name);
+  RELEASE(escaped_key_name);
 
 #if DEBUG_ENABLED && DEBUG_UPDATE_SQL
   DebugX("update-sql", 1, _("%s: TSIG KEY LOOKUP: %s"), desctask(t), query);
@@ -233,7 +239,20 @@ check_new_update_acl(TASK *t, MYDNS_SOA *soa, const char *tsig_key_name) {
   char *query = NULL;
   size_t querylen = 0;
   const char *ip = clientaddr(t);
+  char *xzone = NULL, *xkey = NULL;
   int allowed = 0;
+
+  xzone = sql_escstr(sql, soa->origin);
+  if (!xzone)
+    return -1;
+
+  if (tsig_key_name && *tsig_key_name) {
+    xkey = sql_escstr(sql, (char *)tsig_key_name);
+    if (!xkey) {
+      RELEASE(xzone);
+      return -1;
+    }
+  }
 
   /* Query new update_acl table */
   if (tsig_key_name && strlen(tsig_key_name) > 0) {
@@ -242,14 +261,16 @@ check_new_update_acl(TASK *t, MYDNS_SOA *soa, const char *tsig_key_name) {
       "FROM update_acl "
       "WHERE zone='%s' AND enabled=TRUE AND (key_name='%s' OR key_name IS NULL) "
       "ORDER BY key_name DESC LIMIT 1",
-      soa->origin, tsig_key_name);
+      xzone, xkey);
   } else {
     querylen = sql_build_query(&query,
       "SELECT allow_add, allow_delete, allow_update, allowed_ips "
       "FROM update_acl "
       "WHERE zone='%s' AND enabled=TRUE AND key_name IS NULL",
-      soa->origin);
+      xzone);
   }
+  RELEASE(xzone);
+  RELEASE(xkey);
 
 #if DEBUG_ENABLED && DEBUG_UPDATE_SQL
   DebugX("update-sql", 1, _("%s: NEW ACL CHECK: %s"), desctask(t), query);
@@ -337,9 +358,23 @@ log_update_operation(TASK *t, MYDNS_SOA *soa, const char *operation_type,
   char *query = NULL;
   size_t querylen = 0;
   const char *ip = clientaddr(t);
+  char *xzone = NULL, *xip = NULL, *xkey = NULL, *xoperation = NULL;
+  char *xname = NULL, *xtype = NULL, *xdata = NULL;
 
   if (!audit_update_log)
     return;
+
+  xzone = sql_escstr(sql, soa->origin);
+  xip = sql_escstr(sql, (char *)ip);
+  xoperation = sql_escstr(sql, (char *)operation_type);
+  xname = sql_escstr(sql, (char *)(record_name ? record_name : ""));
+  xtype = sql_escstr(sql, (char *)(record_type ? record_type : ""));
+  xdata = sql_escstr(sql, (char *)(record_data ? record_data : ""));
+  if (tsig_key_name)
+    xkey = sql_escstr(sql, (char *)tsig_key_name);
+  if (!xzone || !xip || !xoperation || !xname || !xtype || !xdata ||
+      (tsig_key_name && !xkey))
+    goto cleanup;
 
 #if DEBUG_ENABLED && DEBUG_UPDATE
   DebugX("update", 1, _("%s: Logging UPDATE operation to update_log"), desctask(t));
@@ -350,15 +385,15 @@ log_update_operation(TASK *t, MYDNS_SOA *soa, const char *operation_type,
     "INSERT INTO update_log (zone, source_ip, key_name, operation_type, "
     "record_name, record_type, record_data, success, rcode, new_serial, created_at) "
     "VALUES ('%s', '%s', %s%s%s, '%s', '%s', '%s', '%s', %d, %d, %u, NOW())",
-    soa->origin,
-    ip,
+    xzone,
+    xip,
     tsig_key_name ? "'" : "",
-    tsig_key_name ? tsig_key_name : "NULL",
+    tsig_key_name ? xkey : "NULL",
     tsig_key_name ? "'" : "",
-    operation_type,
-    record_name ? record_name : "",
-    record_type ? record_type : "",
-    record_data ? record_data : "",
+    xoperation,
+    xname,
+    xtype,
+    xdata,
     success ? 1 : 0,
     rcode,
     soa->serial);
@@ -373,6 +408,14 @@ log_update_operation(TASK *t, MYDNS_SOA *soa, const char *operation_type,
   }
 
   RELEASE(query);
+cleanup:
+  RELEASE(xzone);
+  RELEASE(xip);
+  RELEASE(xkey);
+  RELEASE(xoperation);
+  RELEASE(xname);
+  RELEASE(xtype);
+  RELEASE(xdata);
 }
 /*--- log_update_operation() --------------------------------------------------------------------*/
 
@@ -383,6 +426,28 @@ log_update_operation(TASK *t, MYDNS_SOA *soa, const char *operation_type,
 	Returns 0 on success, -1 on failure
 **************************************************************************************************/
 static int
+skip_wire_name(const unsigned char *message, size_t message_len, size_t *offset) {
+  while (*offset < message_len) {
+    unsigned char len = message[*offset];
+
+    if (len == 0) {
+      (*offset)++;
+      return 0;
+    }
+    if ((len & 0xc0) == 0xc0) {
+      if (message_len - *offset < 2)
+        return -1;
+      *offset += 2;
+      return 0;
+    }
+    if (len > 63 || message_len - *offset - 1 < len)
+      return -1;
+    *offset += (size_t)len + 1;
+  }
+  return -1;
+}
+
+static int
 parse_tsig_record(TASK *t, const unsigned char *message, size_t message_len,
                  char *key_name, size_t key_name_size,
                  unsigned char *mac, size_t *mac_len,
@@ -390,75 +455,55 @@ parse_tsig_record(TASK *t, const unsigned char *message, size_t message_len,
   size_t offset = 12;  /* Start after DNS header */
   int i;
 
-  if (!t->arcount || t->arcount == 0) {
+  if (message_len < offset || !t->arcount || t->arcount == 0) {
     return -1;  /* No Additional records */
   }
 
   /* Skip Question section */
   for (i = 0; i < t->qdcount; i++) {
-    /* Skip QNAME */
-    while (offset < message_len && message[offset] != 0) {
-      if ((message[offset] & 0xC0) == 0xC0) {
-        offset += 2;  /* Compression pointer */
-        break;
-      }
-      offset += message[offset] + 1;
-    }
-    if (offset < message_len && message[offset] == 0) offset++;
+    if (skip_wire_name(message, message_len, &offset) < 0)
+      return -1;
+    if (message_len - offset < 4)
+      return -1;
     offset += 4;  /* QTYPE and QCLASS */
   }
 
   /* Skip Answer section (ANCOUNT for UPDATE is PRCOUNT) */
   for (i = 0; i < t->ancount; i++) {
-    /* Skip NAME */
-    while (offset < message_len && message[offset] != 0) {
-      if ((message[offset] & 0xC0) == 0xC0) {
-        offset += 2;
-        break;
-      }
-      offset += message[offset] + 1;
-    }
-    if (offset < message_len && message[offset] == 0) offset++;
-
-    if (offset + 10 > message_len) return -1;
+    if (skip_wire_name(message, message_len, &offset) < 0 ||
+        message_len - offset < 10)
+      return -1;
     uint16_t rdlength = (message[offset + 8] << 8) | message[offset + 9];
-    offset += 10 + rdlength;
+    offset += 10;
+    if (message_len - offset < rdlength)
+      return -1;
+    offset += rdlength;
   }
 
   /* Skip Authority section (NSCOUNT for UPDATE is UPCOUNT) */
   for (i = 0; i < t->nscount; i++) {
-    /* Skip NAME */
-    while (offset < message_len) {
-      if (message[offset] == 0) {
-        offset++;  /* Skip null terminator */
-        break;
-      }
-      if ((message[offset] & 0xC0) == 0xC0) {
-        offset += 2;  /* Skip compression pointer */
-        break;
-      }
-      /* Regular label: skip length + data */
-      offset += message[offset] + 1;
-    }
-
-    if (offset + 10 > message_len) return -1;
+    if (skip_wire_name(message, message_len, &offset) < 0 ||
+        message_len - offset < 10)
+      return -1;
     uint16_t rdlength = (message[offset + 8] << 8) | message[offset + 9];
-    offset += 10 + rdlength;
+    offset += 10;
+    if (message_len - offset < rdlength)
+      return -1;
+    offset += rdlength;
   }
 
   /* Parse Additional section - TSIG should be last record */
   for (i = 0; i < t->arcount; i++) {
-    size_t name_start = offset;
-
     /* Parse NAME (key name) */
     size_t name_pos = 0;
-    while (offset < message_len && name_pos < key_name_size - 1) {
+    if (!key_name_size)
+      return -1;
+    while (offset < message_len) {
       unsigned char len = message[offset];
 
       if ((len & 0xC0) == 0xC0) {
-        /* Compression pointer - not typical for TSIG but handle it */
-        offset += 2;
-        break;
+        /* RFC 2845 forbids compression of a TSIG owner name. */
+        return -1;
       }
 
       if (len == 0) {
@@ -467,42 +512,37 @@ parse_tsig_record(TASK *t, const unsigned char *message, size_t message_len,
         break;
       }
 
-      if (len > 63 || offset + len >= message_len) return -1;
+      if (len > 63 || message_len - offset - 1 < len ||
+          key_name_size - name_pos <= (size_t)len + 1)
+        return -1;
 
       offset++;
-      for (int j = 0; j < len && name_pos < key_name_size - 1; j++) {
+      for (int j = 0; j < len; j++) {
         key_name[name_pos++] = message[offset++];
       }
 
-      if (name_pos < key_name_size - 1) {
-        key_name[name_pos++] = '.';
-      }
+      key_name[name_pos++] = '.';
     }
 
-    if (offset + 10 > message_len) return -1;
+    if (message_len - offset < 10)
+      return -1;
 
     uint16_t rtype = (message[offset] << 8) | message[offset + 1];
     uint16_t rclass = (message[offset + 2] << 8) | message[offset + 3];
     /* uint32_t ttl = ... not needed */
     uint16_t rdlength = (message[offset + 8] << 8) | message[offset + 9];
     offset += 10;
+    if (message_len - offset < rdlength)
+      return -1;
+    size_t rdata_end = offset + rdlength;
 
     /* Check if this is a TSIG record (type 250, class ANY) */
     if (rtype == 250 && rclass == 255) {
       /* Parse TSIG RDATA */
-      size_t rdata_start = offset;
-
       /* Skip algorithm name */
-      while (offset < message_len && message[offset] != 0) {
-        if ((message[offset] & 0xC0) == 0xC0) {
-          offset += 2;
-          break;
-        }
-        offset += message[offset] + 1;
-      }
-      if (offset < message_len && message[offset] == 0) offset++;
-
-      if (offset + 10 > message_len) return -1;
+      if (skip_wire_name(message, rdata_end, &offset) < 0 ||
+          rdata_end - offset < 10)
+        return -1;
 
       /* Time signed (48-bit) */
       *time_signed = ((uint64_t)message[offset] << 40) |
@@ -521,7 +561,8 @@ parse_tsig_record(TASK *t, const unsigned char *message, size_t message_len,
       uint16_t mac_size = (message[offset] << 8) | message[offset + 1];
       offset += 2;
 
-      if (mac_size > 64 || offset + mac_size > message_len) return -1;
+      if (mac_size > 64 || rdata_end - offset < mac_size)
+        return -1;
 
       /* MAC */
       memcpy(mac, message + offset, mac_size);
@@ -536,7 +577,7 @@ parse_tsig_record(TASK *t, const unsigned char *message, size_t message_len,
     }
 
     /* Skip to next record */
-    offset += rdlength;
+    offset = rdata_end;
   }
 
   return -1;  /* No TSIG found */
@@ -617,16 +658,25 @@ verify_tsig_in_update(TASK *t, unsigned char *request_mac_out, size_t *request_m
   /* Log TSIG usage if enabled */
   if (audit_tsig_log) {
     char *log_query = NULL;
+    char *escaped_ip = NULL;
+    char *escaped_key_name = NULL;
     size_t log_querylen = 0;
     const char *ip = clientaddr(t);
 
-    log_querylen = sql_build_query(&log_query,
-      "INSERT INTO tsig_usage_log (key_id, operation, source_ip, success, created_at) "
-      "SELECT id, 'UPDATE', '%s', TRUE, NOW() FROM tsig_keys WHERE name='%s'",
-      ip, key_name);
+    escaped_ip = sql_escstr(sql, (char *)ip);
+    escaped_key_name = sql_escstr(sql, key_name);
 
-    sql_nrquery(sql, log_query, log_querylen);
+    if (escaped_ip && escaped_key_name) {
+      log_querylen = sql_build_query(&log_query,
+        "INSERT INTO tsig_usage_log (key_id, operation, source_ip, success, created_at) "
+        "SELECT id, 'UPDATE', '%s', TRUE, NOW() FROM tsig_keys WHERE name='%s'",
+        escaped_ip, escaped_key_name);
+
+      sql_nrquery(sql, log_query, log_querylen);
+    }
     RELEASE(log_query);
+    RELEASE(escaped_ip);
+    RELEASE(escaped_key_name);
   }
 
   /* Copy request MAC for response signing */

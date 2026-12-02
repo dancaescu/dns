@@ -38,6 +38,10 @@ const update2FASchema = z.object({
   twofa_contact: z.string().optional(),
 });
 
+const impersonateSchema = z.object({
+  userId: z.number().int().positive(),
+});
+
 /**
  * POST /api/auth/login
  * Login with username/password
@@ -217,6 +221,73 @@ router.post("/logout", async (req, res) => {
     res.json({ success: true });
   } catch (error) {
     console.error("Logout error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+/**
+ * POST /api/auth/impersonate
+ * Create a session for another user (superadmin only)
+ */
+router.post("/impersonate", async (req, res) => {
+  const sessionToken = req.headers.authorization?.replace("Bearer ", "");
+  if (!sessionToken) {
+    return res.status(401).json({ message: "Not authenticated" });
+  }
+
+  const parsed = impersonateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid request", issues: parsed.error.issues });
+  }
+
+  const ipAddress = (req.headers["x-forwarded-for"] as string) || req.socket.remoteAddress || "unknown";
+  const userAgent = req.headers["user-agent"] || "unknown";
+
+  try {
+    const session = await getSession(sessionToken);
+    if (!session) {
+      return res.status(401).json({ message: "Invalid or expired session" });
+    }
+
+    if (session.role !== "superadmin") {
+      return res.status(403).json({ message: "Superadmin access required" });
+    }
+
+    const [rows] = await query<User>(
+      `SELECT id, username, email, full_name, role, active
+       FROM dnsmanager_users
+       WHERE id = ?`,
+      [parsed.data.userId]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const target = rows[0];
+    if (!target.active) {
+      return res.status(400).json({ message: "User is inactive" });
+    }
+
+    const newSessionToken = await createSession(target.id, ipAddress, userAgent);
+    await logAction(session.userId, "other", `Impersonated user ${target.username}`, ipAddress, userAgent, "user", target.id, {
+      impersonatedUserId: target.id,
+      impersonatedUsername: target.username,
+    });
+
+    res.json({
+      success: true,
+      user: {
+        id: target.id,
+        username: target.username,
+        email: target.email,
+        full_name: target.full_name,
+        role: target.role,
+      },
+      sessionToken: newSessionToken,
+    });
+  } catch (error) {
+    console.error("Impersonate error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });

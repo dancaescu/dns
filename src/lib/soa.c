@@ -19,6 +19,7 @@
 **************************************************************************************************/
 
 #include "mydns.h"
+#include <ctype.h>
 #include <time.h>
 
 char *mydns_soa_table_name = NULL;
@@ -26,6 +27,8 @@ char *mydns_soa_where_clause = NULL;
 char *mydns_cf_soa_table_name = NULL;
 char *mydns_cf_default_ns = NULL;
 char *mydns_cf_default_mbox = NULL;
+char **mydns_cf_default_ns_list = NULL;
+int mydns_cf_default_ns_count = 0;
 
 char *mydns_soa_active_types[] = { (char*)"Y", (char*)"N" };
 
@@ -119,7 +122,9 @@ mydns_soa_build_from_cloudflare(SQL_ROW row) {
   strncpy(soa->origin, row[1], sizeof(soa->origin) - 1);
   mydns_soa_ensure_trailing_dot(soa->origin, sizeof(soa->origin));
 
-  if (mydns_cf_default_ns && *mydns_cf_default_ns)
+  if (mydns_cf_default_ns_count > 0 && mydns_cf_default_ns_list && mydns_cf_default_ns_list[0])
+    strncpy(soa->ns, mydns_cf_default_ns_list[0], sizeof(soa->ns) - 1);
+  else if (mydns_cf_default_ns && *mydns_cf_default_ns)
     strncpy(soa->ns, mydns_cf_default_ns, sizeof(soa->ns) - 1);
   else
     snprintf(soa->ns, sizeof(soa->ns), "ns.%s", soa->origin);
@@ -302,13 +307,98 @@ mydns_set_cf_soa_table_name(const char *name) {
     mydns_cf_soa_table_name = NULL;
 }
 
+static void
+mydns_cf_default_ns_free_list(void) {
+  int i;
+  if (!mydns_cf_default_ns_list)
+    return;
+  for (i = 0; i < mydns_cf_default_ns_count; i++) {
+    RELEASE(mydns_cf_default_ns_list[i]);
+  }
+  RELEASE(mydns_cf_default_ns_list);
+  mydns_cf_default_ns_list = NULL;
+  mydns_cf_default_ns_count = 0;
+}
+
+static char *
+trim_whitespace(char *s) {
+  char *end;
+  if (!s)
+    return s;
+  while (*s && isspace((unsigned char)*s))
+    s++;
+  end = s + strlen(s);
+  while (end > s && isspace((unsigned char)*(end - 1)))
+    end--;
+  *end = '\0';
+  return s;
+}
+
+static char *
+dup_with_trailing_dot(const char *s) {
+  size_t len;
+  char *res;
+
+  if (!s)
+    return NULL;
+  len = strlen(s);
+  if (len && s[len - 1] == '.')
+    return STRDUP(s);
+
+  res = ALLOCATE(len + 2, char[]);
+  memcpy(res, s, len);
+  res[len] = '.';
+  res[len + 1] = '\0';
+  return res;
+}
+
+static void
+mydns_cf_default_ns_parse_list(const char *name) {
+  char *copy = NULL;
+  char *token = NULL;
+  char *saveptr = NULL;
+  int count = 0;
+  int idx = 0;
+
+  if (!name || !*name)
+    return;
+
+  copy = STRDUP(name);
+  for (token = strtok_r(copy, ",", &saveptr); token; token = strtok_r(NULL, ",", &saveptr)) {
+    char *trimmed = trim_whitespace(token);
+    if (trimmed && *trimmed)
+      count++;
+  }
+  RELEASE(copy);
+
+  if (!count)
+    return;
+
+  mydns_cf_default_ns_list = ALLOCATE(count, char *);
+  mydns_cf_default_ns_count = count;
+
+  copy = STRDUP(name);
+  saveptr = NULL;
+  for (token = strtok_r(copy, ",", &saveptr); token && idx < count; token = strtok_r(NULL, ",", &saveptr)) {
+    char *trimmed = trim_whitespace(token);
+    if (!trimmed || !*trimmed)
+      continue;
+    mydns_cf_default_ns_list[idx++] = dup_with_trailing_dot(trimmed);
+  }
+  mydns_cf_default_ns_count = idx;
+  RELEASE(copy);
+}
+
 void
 mydns_set_cf_default_ns(const char *name) {
+  mydns_cf_default_ns_free_list();
   RELEASE(mydns_cf_default_ns);
   if (name && *name)
     mydns_cf_default_ns = STRDUP(name);
   else
     mydns_cf_default_ns = NULL;
+
+  mydns_cf_default_ns_parse_list(name);
 }
 
 void
@@ -352,6 +442,7 @@ mydns_soa_parse(SQL_ROW row) {
   rv->expire = atou(row[7]);
   rv->minimum = atou(row[8]);
   rv->ttl = atou(row[9]);
+  rv->use_geoip = GETBOOL(row[10]);
 
   { int ridx = MYDNS_SOA_NUMFIELDS;
     ridx += (mydns_soa_use_active)?1:0;
@@ -404,6 +495,7 @@ mydns_soa_dup(MYDNS_SOA *start, int recurse) {
     soa->expire = s->expire;
     soa->minimum = s->minimum;
     soa->ttl = s->ttl;
+    soa->use_geoip = s->use_geoip;
     soa->recursive = s->recursive;
     soa->next = NULL;
     if (recurse) {
@@ -498,7 +590,7 @@ mydns_soa_load(SQL *sqlConn, MYDNS_SOA **rptr, const char *origin) {
 
   /* Construct query */
   querylen = sql_build_query(&query,
-			     "SELECT "MYDNS_SOA_FIELDS"%s%s FROM %s WHERE origin='%s' AND deleted_at IS NULL%s%s;",
+			     "SELECT "MYDNS_SOA_FIELDS"%s%s FROM %s WHERE origin='%s' AND (deleted_at IS NULL OR deleted_at='0000-00-00 00:00:00' OR deleted_at='0000-00-00')%s%s;",
 			     (mydns_soa_use_active ? ",active" : ""),
 			     (mydns_soa_use_recursive ? ",recursive" : ""),
 			     mydns_soa_table_name, origin,
@@ -552,7 +644,8 @@ mydns_soa_load(SQL *sqlConn, MYDNS_SOA **rptr, const char *origin) {
   }
 
   sql_free(res);
-  mydns_soa_append_cloudflare(sqlConn, &first, &last, origin);
+  /* Always use the global sql pointer for Cloudflare queries */
+  mydns_soa_append_cloudflare(sql, &first, &last, origin);
 
   *rptr = first;
   return (0);

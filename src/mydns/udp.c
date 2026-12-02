@@ -56,6 +56,10 @@ read_udp_query(int fd, int family) {
   }
 
   if ((len = recvfrom(fd, &in, sizeof(in), 0, &addr, &addrlen)) < 0) {
+    static int log_count = 0;
+    if (log_count++ < 5) {
+      Warnx(_("DEBUG read_udp_query: recvfrom returned %d, errno=%d (%s)"), len, errno, strerror(errno));
+    }
     if (
 	(errno == EINTR)
 #ifdef EAGAIN
@@ -66,13 +70,16 @@ read_udp_query(int fd, int family) {
 #endif
 #endif
 	) {
+      if (log_count < 5) Warnx(_("DEBUG read_udp_query: Returning TASK_CONTINUE due to EINTR/EAGAIN"));
       return (TASK_CONTINUE);
     }
     return Warn("%s", _("recvfrom (UDP)"));
   }
   if (len == 0) {
+    Warnx(_("DEBUG read_udp_query: recvfrom returned 0, returning TASK_FAILED"));
     return (TASK_FAILED);
   }
+  Warnx(_("DEBUG read_udp_query: recvfrom SUCCESS, len=%d, creating task"), len);
   if (!(t = IOtask_init(HIGH_PRIORITY_TASK, NEED_ANSWER, fd, SOCK_DGRAM, family, &addr)))
     return (TASK_FAILED);
 
@@ -153,6 +160,9 @@ write_udp_reply(TASK *t) {
   rv = sendto(t->fd, t->reply, t->replylen, 0, addr, addrlen);
 
   if (rv < 0) {
+    /* Verbose instrumentation to track dropped replies */
+    Warnx(_("UDP send failed fd=%d len=%zu family=%d errno=%d (%s) client=%s"),
+          t->fd, t->replylen, t->family, errno, strerror(errno), clientaddr(t));
     if (
 	(errno == EINTR)
 #ifdef EAGAIN
@@ -207,8 +217,20 @@ udp_tick(TASK *t, void *data) {
 static taskexec_t
 udp_read_message(TASK *t, void *data) {
   taskexec_t	res;
+  static int log_count = 0;
 
-  while((res = read_udp_query(t->fd, t->family)) != TASK_CONTINUE) continue;
+  if (log_count++ < 10) {
+    Warnx(_("DEBUG udp_read_message: ENTRY, fd=%d, family=%d"), t->fd, t->family);
+  }
+
+  while((res = read_udp_query(t->fd, t->family)) != TASK_CONTINUE) {
+    if (log_count < 10) Warnx(_("DEBUG udp_read_message: read_udp_query returned %d, continuing loop"), res);
+    continue;
+  }
+
+  if (log_count < 10) {
+    Warnx(_("DEBUG udp_read_message: read_udp_query returned TASK_CONTINUE, exiting"));
+  }
 
   t->timeout = current_time + task_timeout;
 

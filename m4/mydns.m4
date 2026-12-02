@@ -783,8 +783,20 @@ AC_DEFUN([AC_CHOOSE_DB],
 				LIBSQL="$LIBPQ"
 				SQLINCLUDE="$PQ_INCLUDE"
 			else
-				AC_MSG_RESULT([none])
-				AC_MSG_ERROR([No supported database found.  Either MySQL or PostgreSQL is required.])
+				AC_MSG_RESULT([none - recursive resolver mode])
+				## For recursive-only mode (no database)
+				AC_DEFINE([USE_RECURSIVE_ONLY], 1, [Recursive resolver only mode (no database)?])
+				USE_DB_NAME="None (Recursive Resolver)"
+				LIBSQL=""
+				SQLINCLUDE=""
+				AC_MSG_NOTICE([
+
+][  ###
+][  ###  No database support configured.
+][  ###  MyDNS will operate as a recursive resolver only.
+][  ###  This mode is suitable for DNS slaves and forwarders.
+][  ###
+])
 			fi
 		fi
 

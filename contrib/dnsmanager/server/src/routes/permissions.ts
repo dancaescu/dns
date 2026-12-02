@@ -34,7 +34,7 @@ router.get('/zones', requireAuth, async (req: Request, res: Response) => {
     }
 
     // Get SOA zones
-    const [soaZones] = await query<RowDataPacket[]>(`
+    const [soaZones] = await query<RowDataPacket>(`
       SELECT
         s.id,
         s.origin,
@@ -45,7 +45,7 @@ router.get('/zones', requireAuth, async (req: Request, res: Response) => {
     `);
 
     // Get Cloudflare zones
-    const [cfZones] = await query<RowDataPacket[]>(`
+    const [cfZones] = await query<RowDataPacket>(`
       SELECT
         cz.id,
         cz.name AS origin,
@@ -147,7 +147,7 @@ router.get('/users/:accountId', requireAuth, async (req: Request, res: Response)
 
     // Check if user is admin or account admin of this account
     const isAdmin = user.role === 'superadmin';
-    const isAccountAdmin = await query<RowDataPacket[]>(`
+    const [isAccountAdmin] = await query<RowDataPacket>(`
       SELECT 1 FROM dnsmanager_user_accounts
       WHERE account_id = ? AND user_id = ? AND is_account_admin = 1
     `, [accountId, user.userId]);
@@ -157,7 +157,7 @@ router.get('/users/:accountId', requireAuth, async (req: Request, res: Response)
     }
 
     // Get all users in this account with their permissions
-    const users = await query<RowDataPacket[]>(`
+    const [users] = await query<RowDataPacket>(`
       SELECT
         u.id,
         u.username,
@@ -203,7 +203,7 @@ router.get('/users/by-user/:userId', requireAuth, async (req: Request, res: Resp
     }
 
     // Get user permissions including zones and Cloudflare accounts
-    const [permissions] = await query<RowDataPacket[]>(`
+    const [permissions] = await query<RowDataPacket>(`
       SELECT
         p.id,
         p.permission_type,
@@ -263,7 +263,7 @@ router.post('/users/grant', requireAuth, async (req: Request, res: Response) => 
     // For non-superadmin, verify they are account_admin
     if (!isAdmin) {
       // Verify target user exists
-      const [targetUser] = await query<RowDataPacket[]>(`
+      const [targetUser] = await query<RowDataPacket>(`
         SELECT id FROM dnsmanager_users WHERE id = ?
       `, [user_id]);
 
@@ -307,7 +307,7 @@ router.post('/users/grant', requireAuth, async (req: Request, res: Response) => 
 
     // For "create new zone" permissions (zone_id = null), check if it already exists
     if (resource_id === null) {
-      const [existing] = await query<RowDataPacket[]>(`
+      const [existing] = await query<RowDataPacket>(`
         SELECT id FROM dnsmanager_user_permissions
         WHERE user_id = ? AND permission_type = ? AND zone_type = ? AND resource_id IS NULL
       `, [user_id, permission_type, zone_type]);
@@ -361,7 +361,7 @@ router.delete('/users/:permissionId', requireAuth, async (req: Request, res: Res
     }
 
     // Get permission details
-    const [perm] = await query<RowDataPacket[]>(`
+    const [perm] = await query<RowDataPacket>(`
       SELECT p.user_id
       FROM dnsmanager_user_permissions p
       WHERE p.id = ?
@@ -393,7 +393,7 @@ router.get('/cloudflare-accounts', requireAuth, async (req: Request, res: Respon
     }
 
     // Get all Cloudflare accounts
-    const [accounts] = await query<RowDataPacket[]>(`
+    const [accounts] = await query<RowDataPacket>(`
       SELECT id, name, cf_account_id
       FROM cloudflare_accounts
       WHERE deleted_at IS NULL
@@ -429,7 +429,7 @@ router.post('/cloudflare-accounts/grant', requireAuth, async (req: Request, res:
     const permission_type = 'cloudflare_account';
 
     // Check if permission already exists
-    const [existing] = await query<RowDataPacket[]>(`
+    const [existing] = await query<RowDataPacket>(`
       SELECT id FROM dnsmanager_user_permissions
       WHERE user_id = ? AND permission_type = ? AND resource_id = ?
     `, [user_id, permission_type, account_id]);
@@ -467,7 +467,7 @@ router.get('/api-access/:userId', requireAuth, async (req: Request, res: Respons
     const { userId } = req.params;
 
     // Get target user's API access status
-    const [targetUser] = await query<RowDataPacket[]>(`
+    const [targetUser] = await query<RowDataPacket>(`
       SELECT can_use_api FROM dnsmanager_users WHERE id = ?
     `, [userId]);
 
@@ -526,7 +526,7 @@ router.delete('/api-access/:userId/token/:tokenId', requireAuth, async (req: Req
     const { userId, tokenId } = req.params;
 
     // Get target user's account
-    const targetUser = await query<RowDataPacket[]>(`
+    const [targetUser] = await query<RowDataPacket>(`
       SELECT account_id FROM dnsmanager_user_accounts WHERE user_id = ?
     `, [userId]);
 
@@ -538,7 +538,7 @@ router.delete('/api-access/:userId/token/:tokenId', requireAuth, async (req: Req
 
     // Check if current user is admin or account admin
     const isAdmin = user.role === 'superadmin';
-    const isAccountAdmin = await query<RowDataPacket[]>(`
+    const [isAccountAdmin] = await query<RowDataPacket>(`
       SELECT 1 FROM dnsmanager_user_accounts
       WHERE account_id = ? AND user_id = ? AND is_account_admin = 1
     `, [accountId, user.userId]);

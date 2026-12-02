@@ -5,6 +5,33 @@ import { getSession } from '../auth.js';
 
 const router = Router();
 
+type AccessControlSchema = {
+  hasPriority: boolean;
+  hasCreatedAt: boolean;
+  hasUpdatedAt: boolean;
+  hasDateCreated: boolean;
+  hasCreatedBy: boolean;
+};
+
+let accessControlSchema: AccessControlSchema | null = null;
+
+async function getAccessControlSchema(): Promise<AccessControlSchema> {
+  if (accessControlSchema) return accessControlSchema;
+
+  const [rows] = await query<RowDataPacket>("SHOW COLUMNS FROM access_control");
+  const columns = new Set(rows.map((row) => String((row as any).Field)));
+
+  accessControlSchema = {
+    hasPriority: columns.has("priority"),
+    hasCreatedAt: columns.has("created_at"),
+    hasUpdatedAt: columns.has("updated_at"),
+    hasDateCreated: columns.has("date_created"),
+    hasCreatedBy: columns.has("created_by"),
+  };
+
+  return accessControlSchema;
+}
+
 // Middleware to check authentication
 async function requireAuth(req: any, res: any, next: any) {
   const sessionToken = req.headers.authorization?.replace("Bearer ", "");
@@ -33,7 +60,28 @@ function requireAdmin(req: any, res: Response, next: any) {
 // GET /api/acl - List all ACL rules
 router.get('/', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const [rules] = await query<RowDataPacket[]>(`
+    const schema = await getAccessControlSchema();
+    const priorityExpr = schema.hasPriority ? "priority" : "100";
+    const createdAtExpr = schema.hasCreatedAt
+      ? "created_at"
+      : schema.hasDateCreated
+      ? "date_created"
+      : "NOW()";
+    const updatedAtExpr = schema.hasUpdatedAt
+      ? "updated_at"
+      : schema.hasDateCreated
+      ? "date_created"
+      : "NOW()";
+    const orderParts: string[] = [];
+    if (schema.hasPriority) orderParts.push("priority ASC");
+    const createdOrder = schema.hasCreatedAt
+      ? "created_at"
+      : schema.hasDateCreated
+      ? "date_created"
+      : "id";
+    orderParts.push(`${createdOrder} DESC`);
+
+    const [rules] = await query<RowDataPacket>(`
       SELECT
         id,
         target,
@@ -41,12 +89,12 @@ router.get('/', requireAuth, requireAdmin, async (req: Request, res: Response) =
         value,
         action,
         description,
-        priority,
         enabled,
-        created_at,
-        updated_at
+        ${priorityExpr} AS priority,
+        ${createdAtExpr} AS created_at,
+        ${updatedAtExpr} AS updated_at
       FROM access_control
-      ORDER BY priority ASC, created_at DESC
+      ORDER BY ${orderParts.join(", ")}
     `);
 
     res.json({ rules: rules || [] });
@@ -59,7 +107,7 @@ router.get('/', requireAuth, requireAdmin, async (req: Request, res: Response) =
 // GET /api/acl/:id - Get single ACL rule
 router.get('/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const [rows] = await query<RowDataPacket[]>(
+    const [rows] = await query<RowDataPacket>(
       'SELECT * FROM access_control WHERE id = ?',
       [req.params.id]
     );
@@ -80,6 +128,7 @@ router.post('/', requireAuth, requireAdmin, async (req: Request, res: Response) 
   try {
     const user = (req as any).user;
     const { target, type, value, action, description, priority, enabled } = req.body;
+    const schema = await getAccessControlSchema();
 
     // Validate required fields
     if (!target || !type || !value || !action) {
@@ -130,11 +179,31 @@ router.post('/', requireAuth, requireAdmin, async (req: Request, res: Response) 
       }
     }
 
-    const [result] = await execute<ResultSetHeader>(`
-      INSERT INTO access_control
-        (target, type, value, action, description, priority, enabled, created_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `, [target, type, value, action, description || null, priority || 100, enabled !== false ? 1 : 0, user.user_id]);
+    const insertColumns = ["target", "type", "value", "action", "description", "enabled"];
+    const insertValues: any[] = [
+      target,
+      type,
+      value,
+      action,
+      description || null,
+      enabled !== false ? 1 : 0,
+    ];
+
+    if (schema.hasPriority) {
+      insertColumns.push("priority");
+      insertValues.push(priority || 100);
+    }
+
+    if (schema.hasCreatedBy) {
+      insertColumns.push("created_by");
+      insertValues.push(user.userId);
+    }
+
+    const placeholders = insertColumns.map(() => "?").join(", ");
+    const result = await execute<ResultSetHeader>(
+      `INSERT INTO access_control (${insertColumns.join(", ")}) VALUES (${placeholders})`,
+      insertValues
+    );
 
     res.json({
       message: 'ACL rule created successfully',
@@ -149,11 +218,11 @@ router.post('/', requireAuth, requireAdmin, async (req: Request, res: Response) 
 // PUT /api/acl/:id - Update ACL rule
 router.put('/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const user = (req as any).user;
     const { target, type, value, action, description, priority, enabled } = req.body;
+    const schema = await getAccessControlSchema();
 
     // Check if rule exists
-    const [existing] = await query<RowDataPacket[]>(
+    const [existing] = await query<RowDataPacket>(
       'SELECT id FROM access_control WHERE id = ?',
       [req.params.id]
     );
@@ -209,8 +278,10 @@ router.put('/:id', requireAuth, requireAdmin, async (req: Request, res: Response
       values.push(description);
     }
     if (priority !== undefined) {
-      updates.push('priority = ?');
-      values.push(priority);
+      if (schema.hasPriority) {
+        updates.push('priority = ?');
+        values.push(priority);
+      }
     }
     if (enabled !== undefined) {
       updates.push('enabled = ?');
@@ -221,7 +292,9 @@ router.put('/:id', requireAuth, requireAdmin, async (req: Request, res: Response
       return res.status(400).json({ error: 'No fields to update' });
     }
 
-    updates.push('updated_at = NOW()');
+    if (schema.hasUpdatedAt) {
+      updates.push('updated_at = NOW()');
+    }
     values.push(req.params.id);
 
     await execute(
@@ -239,7 +312,7 @@ router.put('/:id', requireAuth, requireAdmin, async (req: Request, res: Response
 // DELETE /api/acl/:id - Delete ACL rule
 router.delete('/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const [result] = await execute<ResultSetHeader>(
+    const result = await execute<ResultSetHeader>(
       'DELETE FROM access_control WHERE id = ?',
       [req.params.id]
     );
@@ -258,7 +331,7 @@ router.delete('/:id', requireAuth, requireAdmin, async (req: Request, res: Respo
 // GET /api/acl/stats - Get ACL statistics
 router.get('/stats/summary', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const [stats] = await query<RowDataPacket[]>(`
+    const [stats] = await query<RowDataPacket>(`
       SELECT
         target,
         COUNT(*) as total_rules,
@@ -280,7 +353,7 @@ router.get('/stats/summary', requireAuth, requireAdmin, async (req: Request, res
 // GET /api/acl/cache-config - Get DNS cache configuration
 router.get('/cache-config', requireAuth, requireAdmin, async (req: Request, res: Response) => {
   try {
-    const [rows] = await query<RowDataPacket[]>(
+    const [rows] = await query<RowDataPacket>(
       'SELECT * FROM dns_cache_config LIMIT 1'
     );
 
@@ -327,7 +400,7 @@ router.put('/cache-config', requireAuth, requireAdmin, async (req: Request, res:
     }
 
     // Check if config exists
-    const [existing] = await query<RowDataPacket[]>('SELECT id FROM dns_cache_config LIMIT 1');
+    const [existing] = await query<RowDataPacket>('SELECT id FROM dns_cache_config LIMIT 1');
 
     const updates: string[] = [];
     const values: any[] = [];

@@ -20,6 +20,7 @@
 
 #include "named.h"
 #include "dnssec-query.h"
+#include <ldns/ldns.h>
 
 /* Make this nonzero to enable debugging for this source file */
 #define	DEBUG_REPLY	1
@@ -476,15 +477,13 @@ reply_add_a(TASK *t, RR *r) {
   uint32_t	ip = 0;
   const char	*data_value = MYDNS_RR_DATA_VALUE(rr);
   char		*geo_data = NULL;
-  int		zone_geoip_enabled = 0;
 
   memset(&addr, 0, sizeof(addr));
 
   /* Check for GeoIP-specific data */
-  if (GeoIP && t->client_sensor_id > 0 && t->zone > 0) {
-    /* Check if zone has GeoIP enabled */
-    zone_geoip_enabled = geoip_zone_enabled(GeoIP, t->zone);
-    if (zone_geoip_enabled == 1) {
+  if (GeoIP && t->client_sensor_id > 0) {
+    MYDNS_SOA *soa = find_soa2(t, t->qname, NULL);
+    if (soa && soa->use_geoip) {
       /* Try to get location-specific data */
       geo_data = geoip_get_rr_data(GeoIP, r->id, t->client_sensor_id);
       if (geo_data) {
@@ -497,6 +496,18 @@ reply_add_a(TASK *t, RR *r) {
   }
 
   if (inet_pton(AF_INET, data_value, (void *)&addr) <= 0) {
+    /*
+     * Bad A rdata. For AXFR/IXFR skip it so a single bad row
+     * doesn't abort the whole transfer; for normal queries
+     * keep the existing SERVFAIL behaviour.
+     */
+    if (t->qtype == DNS_QTYPE_AXFR || t->qtype == DNS_QTYPE_IXFR) {
+      Warnx("%s: rr %u: %s (A %s) (address=\"%s\") -- skipped for transfer",
+            desctask(t), r->id, _("invalid address in \"data\""), _("record"),
+            (char *)MYDNS_RR_DATA_VALUE(rr));
+      return 0;
+    }
+
     dnserror(t, DNS_RCODE_SERVFAIL, ERR_INVALID_ADDRESS);
     return rr_error(r->id, _("rr %u: %s (A %s) (address=\"%s\")"), r->id,
 		    _("invalid address in \"data\""), _("record"), (char*)MYDNS_RR_DATA_VALUE(rr));
@@ -538,15 +549,13 @@ reply_add_aaaa(TASK *t, RR *r) {
   uint8_t	addr[16];
   const char	*data_value = MYDNS_RR_DATA_VALUE(rr);
   char		*geo_data = NULL;
-  int		zone_geoip_enabled = 0;
 
   memset(&addr, 0, sizeof(addr));
 
   /* Check for GeoIP-specific data */
-  if (GeoIP && t->client_sensor_id > 0 && t->zone > 0) {
-    /* Check if zone has GeoIP enabled */
-    zone_geoip_enabled = geoip_zone_enabled(GeoIP, t->zone);
-    if (zone_geoip_enabled == 1) {
+  if (GeoIP && t->client_sensor_id > 0) {
+    MYDNS_SOA *soa = find_soa2(t, t->qname, NULL);
+    if (soa && soa->use_geoip) {
       /* Try to get location-specific data */
       geo_data = geoip_get_rr_data(GeoIP, r->id, t->client_sensor_id);
       if (geo_data) {
@@ -559,6 +568,13 @@ reply_add_aaaa(TASK *t, RR *r) {
   }
 
   if (inet_pton(AF_INET6, data_value, (void *)&addr) <= 0) {
+    if (t->qtype == DNS_QTYPE_AXFR || t->qtype == DNS_QTYPE_IXFR) {
+      Warnx("%s: rr %u: %s (AAAA %s) (address=\"%s\") -- skipped for transfer",
+            desctask(t), r->id, _("invalid address in \"data\""), _("record"),
+            (char *)MYDNS_RR_DATA_VALUE(rr));
+      return 0;
+    }
+
     dnserror(t, DNS_RCODE_SERVFAIL, ERR_INVALID_ADDRESS);
     return rr_error(r->id, _("rr %u: %s (AAAA %s) (address=\"%s\")"), r->id,
 		    _("invalid address in \"data\""), _("record"), (char*)MYDNS_RR_DATA_VALUE(rr));
@@ -969,33 +985,72 @@ reply_add_txt(TASK *t, RR *r) {
 
 
 /**************************************************************************************************
-	REPLY_ADD_OPAQUE
-	Adds a generic record with opaque data (for modern record types).
-	Treats the data field as raw text/data to be returned as-is.
-	Unlike TXT records, does not add a length prefix before the data.
+REPLY_ADD_OPAQUE
+Adds a modern record by parsing its presentation-format RDATA with ldns.
+Copying presentation text directly onto the wire creates malformed DNS records.
 **************************************************************************************************/
 static inline int
 reply_add_opaque(TASK *t, RR *r, dns_qtype_t qtype, const char *desc) {
   char		*dest = NULL;
-  size_t	size = 0;
-  size_t	len = 0;
+  char          *text = NULL;
+  uint8_t       *wire = NULL;
+  size_t        wire_len = 0, pos = 0, rdata_len = 0;
+  ldns_rr       *parsed = NULL;
+  ldns_status   status;
   MYDNS_RR	*rr = (MYDNS_RR *)r->rr;
 
-  len = MYDNS_RR_DATA_LENGTH(rr);
+  ASPRINTF(&text, ". %u IN %s %s", rr->ttl, desc,
+           (char *)MYDNS_RR_DATA_VALUE(rr));
+  status = ldns_rr_new_frm_str(&parsed, text, rr->ttl, NULL, NULL);
+  RELEASE(text);
+  if (status != LDNS_STATUS_OK || !parsed)
+    return rr_error(r->id, _("rr %u: invalid %s RDATA (data=\"%s\")"),
+                    r->id, desc, (char *)MYDNS_RR_DATA_VALUE(rr));
+
+  status = ldns_rr2wire(&wire, parsed, LDNS_SECTION_ANSWER, &wire_len);
+  ldns_rr_free(parsed);
+  if (status != LDNS_STATUS_OK || !wire)
+    return rr_error(r->id, _("rr %u: unable to encode %s RDATA"), r->id, desc);
+
+  /* Skip the owner name and fixed RR header in the ldns wire record. */
+  while (pos < wire_len && wire[pos] != 0) {
+    if ((wire[pos] & 0xc0) == 0xc0) {
+      pos += 2;
+      break;
+    }
+    if (wire[pos] > 63 || wire_len - pos - 1 < wire[pos])
+      goto invalid_wire;
+    pos += (size_t)wire[pos] + 1;
+  }
+  if (pos < wire_len && wire[pos] == 0)
+    pos++;
+  if (wire_len - pos < 10)
+    goto invalid_wire;
+  rdata_len = ((size_t)wire[pos + 8] << 8) | wire[pos + 9];
+  pos += 10;
+  if (wire_len - pos != rdata_len || rdata_len > UINT16_MAX)
+    goto invalid_wire;
 
   if (reply_start_rr(t, r, (char*)r->name, qtype, rr->ttl, desc) < 0)
-    return (-1);
+    goto fail;
 
-  size = len;
-  r->length += SIZE16 + size;
+  r->length += SIZE16 + rdata_len;
 
-  if (!(dest = rdata_enlarge(t, SIZE16 + size)))
+  if (!(dest = rdata_enlarge(t, SIZE16 + rdata_len))) {
+    LDNS_FREE(wire);
     return dnserror(t, DNS_RCODE_SERVFAIL, ERR_INTERNAL);
+  }
 
-  DNS_PUT16(dest, size);
-  memcpy(dest, MYDNS_RR_DATA_VALUE(rr), len);
-  dest += len;
+  DNS_PUT16(dest, rdata_len);
+  DNS_PUT(dest, wire + pos, rdata_len);
+  LDNS_FREE(wire);
   return (0);
+
+invalid_wire:
+  Warnx(_("rr %u: ldns returned invalid wire data for %s"), r->id, desc);
+fail:
+  LDNS_FREE(wire);
+  return (-1);
 }
 /*--- reply_add_opaque() ------------------------------------------------------------------------*/
 
@@ -1460,7 +1515,8 @@ truncate_rrlist(TASK *t, off_t maxpkt, RRLIST *rrlist, datasection_t ds) {
 **************************************************************************************************/
 static void
 reply_check_truncation(TASK *t, int *ancount, int *nscount, int *arcount) {
-  size_t maxpkt = (t->protocol == SOCK_STREAM ? DNS_MAXPACKETLEN_TCP : DNS_MAXPACKETLEN_UDP);
+  size_t maxpkt = (t->protocol == SOCK_STREAM ? DNS_MAXPACKETLEN_TCP : (t->edns_present ? t->edns_udp_size : 512));
+  if (t->edns_present) maxpkt -= 11;
   size_t maxrd = maxpkt - (DNS_HEADERSIZE + t->qdlen);
 
   if (t->rdlen <= maxrd)
@@ -1515,28 +1571,21 @@ build_reply(TASK *t, int want_additional) {
   char	*dest = NULL;
   int	ancount = 0, nscount = 0, arcount = 0;
 
+  /* Error handling may build a reply before the normal task path builds it
+     again. Recreate packet bytes and compression offsets from the RR lists. */
+  t->rdlen = 0;
+  RELEASE(t->rdata);
+  RELEASE(t->reply);
+  name_forget(t);
+  (void)reply_init(t);
+
   /* Add data to ADDITIONAL section */
   if (want_additional) {
     reply_add_additional(t, &t->an);
     reply_add_additional(t, &t->ns);
   }
 
-  /* Add DNSSEC records if enabled and zone supports it */
-  /* Note: This is a simplified integration - full version would iterate through RRsets */
-  if (dnssec_enabled && t->zone) {
-    /* For DNSKEY queries, add DNSKEYs and their RRSIGs */
-    if (t->qtype == DNS_QTYPE_DNSKEY) {
-      dnssec_add_to_response(t, ANSWER, t->zone, t->qname, t->qname, DNS_QTYPE_DNSKEY);
-    }
-    /* For NXDOMAIN, add NSEC3 proof */
-    else if (t->hdr.rcode == DNS_RCODE_NXDOMAIN) {
-      dnssec_add_nxdomain_proof(t, t->zone, t->qname, t->qname);
-    }
-    /* For other queries, add RRSIG for the queried RRset */
-    else if (t->an.size > 0) {
-      dnssec_add_to_response(t, ANSWER, t->zone, t->qname, t->qname, t->qtype);
-    }
-  }
+  dnssec_prepare_response(t);
 
   /* Sort records where necessary */
   if (t->an.a_records > 1)			/* ANSWER section: Sort A/AAAA records */
@@ -1562,6 +1611,18 @@ build_reply(TASK *t, int want_additional) {
 
   /* Verify reply length */
   reply_check_truncation(t, &ancount, &nscount, &arcount);
+
+  if (t->edns_present) {
+    char *opt=rdata_enlarge(t,11);
+    if(opt) {
+      *opt++=0;
+      DNS_PUT16(opt,DNS_QTYPE_OPT);
+      DNS_PUT16(opt,t->edns_udp_size);
+      DNS_PUT32(opt,t->dnssec_do?0x8000:0);
+      DNS_PUT16(opt,0);
+      arcount++;
+    }
+  }
 
   /* Make sure header bits are set correctly */
   t->hdr.qr = 1;

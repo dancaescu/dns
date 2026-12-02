@@ -108,14 +108,14 @@ export function Sidebar({ user }: SidebarProps) {
                 <button
                   key={item.path}
                   onClick={() => navigate(item.path)}
-                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-all ${
+                  className={`w-full flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-medium transition-all ${
                     active
                       ? "bg-primary/10 text-primary border border-primary/20"
                       : "text-gray-700 hover:bg-gray-100 border border-transparent"
                   }`}
                 >
-                  <Icon className={`h-5 w-5 ${active ? "text-primary" : "text-gray-500"}`} />
-                  {item.label}
+                  <Icon className={`h-5 w-5 shrink-0 ${active ? "text-primary" : "text-gray-500"}`} />
+                  <span className="text-left leading-tight">{item.label}</span>
                 </button>
               );
             })}

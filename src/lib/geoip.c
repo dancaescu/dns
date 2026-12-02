@@ -13,15 +13,58 @@
 /* Global GeoIP database path */
 #define GEOIP_DATABASE_PATH "/usr/share/GeoIP/GeoIP.dat"
 
+static SQL *geoip_db = NULL;
+static int geoip_db_enabled = 0;
+static int geoip_db_warned = 0;
+
+static SQL *geoip_get_db(void) {
+#if USE_PGSQL
+    return sql;
+#else
+    if (!geoip_db_enabled) {
+        return NULL;
+    }
+    if (!geoip_db) {
+        geoip_db = sql_open_new();
+    }
+    return geoip_db;
+#endif
+}
+
+static void geoip_reset_db(void) {
+#if !USE_PGSQL
+    sql_close(geoip_db);
+#endif
+}
+
+/* Detach copied SQL handles in a fork child without disturbing the parent process. */
+void geoip_detach_after_fork(GEOIP_CTX *ctx) {
+#if !USE_PGSQL
+    sql_detach_after_fork(&geoip_db);
+#endif
+    if (ctx) {
+        ctx->db = NULL;
+    }
+}
+
 /*
  * Initialize GeoIP context
  */
 GEOIP_CTX* geoip_init(SQL *db) {
     GEOIP_CTX *ctx;
+    const char *geoip_db_env = getenv("MYDNS_GEOIP_DB");
+
+    if (geoip_db_env && atoi(geoip_db_env) > 0) {
+        geoip_db_enabled = 1;
+    }
 
     /* MySQL-free mode: Allow NULL database for basic GeoIP functionality */
     if (!db) {
         Warnx(_("geoip_init: NULL database connection - GeoIP features requiring DB disabled"));
+    }
+    if (!geoip_db_enabled && !geoip_db_warned) {
+        Warnx(_("geoip_init: GeoIP DB queries disabled (set MYDNS_GEOIP_DB=1 to enable)"));
+        geoip_db_warned = 1;
     }
 
     ctx = (GEOIP_CTX*)malloc(sizeof(GEOIP_CTX));
@@ -85,7 +128,14 @@ int geoip_get_sensor_for_country(GEOIP_CTX *ctx, const char *country_code) {
     char query[512];
     int sensor_id = -1;
 
-    if (!ctx || !ctx->db || !country_code) {
+    if (!ctx || !country_code) {
+        return -1;
+    }
+    if (!geoip_db_enabled) {
+        return 0;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return -1;
     }
 
@@ -96,6 +146,7 @@ int geoip_get_sensor_for_country(GEOIP_CTX *ctx, const char *country_code) {
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_get_sensor_for_country: query failed: %s"), query);
+        geoip_reset_db();
         return -1;
     }
 
@@ -118,7 +169,14 @@ int geoip_get_default_sensor(GEOIP_CTX *ctx) {
     char query[256];
     int sensor_id = -1;
 
-    if (!ctx || !ctx->db) {
+    if (!ctx) {
+        return -1;
+    }
+    if (!geoip_db_enabled) {
+        return 0;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return -1;
     }
 
@@ -128,6 +186,7 @@ int geoip_get_default_sensor(GEOIP_CTX *ctx) {
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_get_default_sensor: query failed"));
+        geoip_reset_db();
         return -1;
     }
 
@@ -150,7 +209,14 @@ int geoip_zone_enabled(GEOIP_CTX *ctx, int zone_id) {
     char query[256];
     int enabled = 0;
 
-    if (!ctx || !ctx->db || zone_id <= 0) {
+    if (!ctx || zone_id <= 0) {
+        return -1;
+    }
+    if (!geoip_db_enabled) {
+        return 0;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return -1;
     }
 
@@ -160,6 +226,7 @@ int geoip_zone_enabled(GEOIP_CTX *ctx, int zone_id) {
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_zone_enabled: query failed"));
+        geoip_reset_db();
         return -1;
     }
 
@@ -180,7 +247,14 @@ char* geoip_get_rr_data(GEOIP_CTX *ctx, int rr_id, int sensor_id) {
     char query[512];
     char *data = NULL;
 
-    if (!ctx || !ctx->db || rr_id <= 0 || sensor_id <= 0) {
+    if (!ctx || rr_id <= 0 || sensor_id <= 0) {
+        return NULL;
+    }
+    if (!geoip_db_enabled) {
+        return NULL;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return NULL;
     }
 
@@ -191,6 +265,7 @@ char* geoip_get_rr_data(GEOIP_CTX *ctx, int rr_id, int sensor_id) {
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_get_rr_data: query failed"));
+        geoip_reset_db();
         return NULL;
     }
 
@@ -261,7 +336,14 @@ ACCESS_ACTION geoip_check_access(GEOIP_CTX *ctx, const char *ip, int zone_id,
     int blacklist_matched = 0;
     ACCESS_ACTION action = ACCESS_ALLOWED;
 
-    if (!ctx || !ctx->db || !ip) {
+    if (!ctx || !ip) {
+        return ACCESS_ERROR;
+    }
+    if (!geoip_db_enabled) {
+        return ACCESS_ALLOWED;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return ACCESS_ERROR;
     }
 
@@ -285,6 +367,7 @@ ACCESS_ACTION geoip_check_access(GEOIP_CTX *ctx, const char *ip, int zone_id,
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_check_access: query failed"));
+        geoip_reset_db();
         return ACCESS_ERROR;
     }
 
@@ -385,7 +468,14 @@ int geoip_log_access(GEOIP_CTX *ctx, const char *ip, const char *country_code,
     char *escaped_rule;
     SQL_RES *res;
 
-    if (!ctx || !ctx->db || !ip) {
+    if (!ctx || !ip) {
+        return -1;
+    }
+    if (!geoip_db_enabled) {
+        return 0;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return -1;
     }
 
@@ -418,6 +508,8 @@ int geoip_log_access(GEOIP_CTX *ctx, const char *ip, const char *country_code,
     res = sql_query(ctx->db, query, strlen(query));
     if (res) {
         sql_free(res);
+    } else {
+        geoip_reset_db();
     }
 
     return 0;
@@ -432,7 +524,14 @@ int geoip_get_sensor_info(GEOIP_CTX *ctx, int sensor_id, char *location_name,
     SQL_ROW row;
     char query[256];
 
-    if (!ctx || !ctx->db || sensor_id <= 0 || !location_name || !location_code) {
+    if (!ctx || sensor_id <= 0 || !location_name || !location_code) {
+        return -1;
+    }
+    if (!geoip_db_enabled) {
+        return -1;
+    }
+    ctx->db = geoip_get_db();
+    if (!ctx->db) {
         return -1;
     }
 
@@ -446,6 +545,7 @@ int geoip_get_sensor_info(GEOIP_CTX *ctx, int sensor_id, char *location_name,
 
     if (!(res = sql_query(ctx->db, query, strlen(query)))) {
         Warnx(_("geoip_get_sensor_info: query failed"));
+        geoip_reset_db();
         return -1;
     }
 

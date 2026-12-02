@@ -1,0 +1,23 @@
+name: '<inventory-id>'
+data-dir: /var/lib/dnsmanager-etcd
+auto-compaction-mode: periodic
+auto-compaction-retention: '1h'
+quota-backend-bytes: 2147483648
+listen-client-urls: 'https://<local-address>:2379'
+advertise-client-urls: 'https://<local-address>:2379'
+listen-peer-urls: 'https://<local-address>:2380'
+initial-advertise-peer-urls: 'https://<local-address>:2380'
+initial-cluster: 'detroit=https://169.197.174.17:2380,nyc31=https://164.90.130.155:2380,tor11=https://138.197.135.65:2380'
+initial-cluster-token: nsadmin-dnssec-v1
+initial-cluster-state: new
+client-transport-security:
+  cert-file: /etc/multitel/nsadmin-coordination/server.crt
+  key-file: /etc/multitel/nsadmin-coordination/server.key
+  client-cert-auth: true
+  trusted-ca-file: /etc/multitel/nsadmin-coordination/client-ca.crt
+peer-transport-security:
+  cert-file: /etc/multitel/nsadmin-coordination/peer.crt
+  key-file: /etc/multitel/nsadmin-coordination/peer.key
+  client-cert-auth: true
+  trusted-ca-file: /etc/multitel/nsadmin-coordination/peer-ca.crt
+  allowed-cn: ['dnsmanager-etcd-peer']

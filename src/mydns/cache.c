@@ -554,6 +554,7 @@ zone_cache_find(TASK *t, uint32_t zone, char *origin, dns_qtype_t type,
           soa->expire = mem_zone->soa->expire;
           soa->minimum = mem_zone->soa->minimum;
           soa->ttl = mem_zone->soa->ttl;
+          soa->use_geoip = mem_zone->soa->use_geoip;
           soa->recursive = 0;
         }
 #if DEBUG_ENABLED && DEBUG_CACHE
@@ -769,7 +770,7 @@ reply_cache_find(TASK *t) {
 
   /* Look at the appropriate node.  Descend list and find match. */
   for (n = ReplyCache->nodes[hash]; n; n = n->next_node) {
-    if ((n->namelen == t->qdlen) && (n->type == t->qtype) && (n->protocol == t->protocol)) {
+    if ((n->namelen == t->qdlen) && (n->type == t->qtype) && (n->protocol == t->protocol) && n->edns_present == t->edns_present && n->dnssec_do == t->dnssec_do && n->edns_udp_size == t->edns_udp_size) {
       if (!n->name)
 	Errx(_("reply cache node %p at hash %u has NULL name"), n, hash);
       if (!memcmp(n->name, t->qd, t->qdlen)) {
@@ -851,7 +852,7 @@ add_reply_to_cache(TASK *t) {
 
   /* Look at the appropriate node.  Descend list and find match. */
   for (n = ReplyCache->nodes[hash]; n; n = n->next_node) {
-    if ((n->namelen == t->qdlen) && (n->type == t->qtype) && (n->protocol == t->protocol)) {
+    if ((n->namelen == t->qdlen) && (n->type == t->qtype) && (n->protocol == t->protocol) && n->edns_present == t->edns_present && n->dnssec_do == t->dnssec_do && n->edns_udp_size == t->edns_udp_size) {
       if (!n->name)
 	Errx(_("reply cache node %p at hash %u has NULL name"), n, hash);
 
@@ -888,6 +889,7 @@ add_reply_to_cache(TASK *t) {
   n->zone = t->zone;
   n->type = t->qtype;
   n->protocol = t->protocol;
+  n->edns_present=t->edns_present; n->dnssec_do=t->dnssec_do; n->edns_udp_size=t->edns_udp_size;
   memcpy(n->name, t->qd, t->qdlen);
   n->namelen = t->qdlen;
 
@@ -955,7 +957,7 @@ add_reply_to_cache(TASK *t) {
 	  ptr = (uchar*)t->reply + offset;
 	  DNS_GET16(rdlen, ptr);
 	  offset += SIZE16;
-	  if (ttl < min_ttl)
+	  if (type != DNS_QTYPE_OPT && ttl < min_ttl)
 	    min_ttl = ttl;
 	  offset += rdlen;
 	}

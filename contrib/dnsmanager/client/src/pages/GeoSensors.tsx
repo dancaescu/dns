@@ -40,9 +40,10 @@ interface SensorScriptVersion {
 interface GeoSensorsProps {
   user: User;
   onLogout: () => void;
+  onImpersonate?: (token: string, user: User) => void;
 }
 
-export function GeoSensors({ user, onLogout }: GeoSensorsProps) {
+export function GeoSensors({ user, onLogout, onImpersonate }: GeoSensorsProps) {
   const [sensors, setSensors] = useState<Sensor[]>([]);
   const [scriptVersions, setScriptVersions] = useState<SensorScriptVersion[]>([]);
   const [loading, setLoading] = useState(true);
@@ -286,7 +287,7 @@ export function GeoSensors({ user, onLogout }: GeoSensorsProps) {
 
   if (loading) {
     return (
-      <Layout user={user} onLogout={onLogout} title="GeoIP Sensors">
+      <Layout user={user} onLogout={onLogout} title="GeoIP Sensors" onImpersonate={onImpersonate}>
         <div className="flex items-center justify-center h-64">
           <RefreshCw className="h-8 w-8 animate-spin text-primary" />
         </div>
@@ -298,6 +299,7 @@ export function GeoSensors({ user, onLogout }: GeoSensorsProps) {
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       title="GeoIP Sensors"
       subtitle="Manage geographic DNS sensors for location-aware responses"
     >

@@ -80,17 +80,13 @@ addrlist_add(int family, void *address, int port) {
   memset(&addr6, 0, sizeof(addr6));
 #endif
 
-  /* Copy address into struct and make sure it's not the "catch-all" address */
+  /* Copy address into struct; allow catch-all (INADDR_ANY) so we can bind all interfaces */
   if (family == AF_INET) {
     memcpy(&addr4, address, sizeof(struct in_addr));
-    if (addr4.s_addr == INADDR_ANY)
-      return;
   }
 #if HAVE_IPV6
   else if (family == AF_INET6) {
     memcpy(&addr6, address, sizeof(struct in6_addr));
-    if (!memcmp(&addr6, &in6addr_any, sizeof(struct in6_addr)))
-      return;
   }
 #endif
   else return;	/* Invalid family */
@@ -331,7 +327,8 @@ addrlist_load(int port) {
     n += sizeof(struct ifreq);
 #endif /* HAVE_SOCKADDR_SA_LEN */
 
-    if (ifr->ifr_flags & IFF_UP)					/* Must be up */
+    /* Only consider interfaces that are actually up */
+    if (!(ifr->ifr_flags & IFF_UP))
       continue;
     if (ioctl(sockfd, SIOCGIFADDR, ifr) < 0)				/* Get address */
       continue;
@@ -536,12 +533,9 @@ ipv4_listener(struct sockaddr_in *sa, int protocol) {
       return -1;
     }
   } else {
-    int n, size;
-
-    for (n = 1; n < 1024; n++) {
-      size = n * 1024;
-      if ((setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size))) < 0)
-	break;
+    int size = 128 * 1024 * 1024; /* Aim for 128MB UDP receive buffer */
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) < 0) {
+      Warn(_("ipv4_listener: setsockopt SO_RCVBUF to %d failed on socket %d (UDP)"), size, fd);
     }
   }
 
@@ -593,12 +587,9 @@ ipv6_listener(struct sockaddr_in6 *sa, int protocol) {
       return -1;
     }
   } else {
-    int n = 0;
-
-    for (n = 1; n < 1024; n++) {
-      int size = n * 1024;
-      if ((setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size))) < 0)
-	break;
+    int size = 128 * 1024 * 1024; /* Aim for 128MB UDP receive buffer */
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) < 0) {
+      Warn(_("ipv6_listener: setsockopt SO_RCVBUF to %d failed on socket %d (UDP)"), size, fd);
     }
   }
 

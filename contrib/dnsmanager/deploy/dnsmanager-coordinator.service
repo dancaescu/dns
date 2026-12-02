@@ -1,0 +1,26 @@
+[Unit]
+Description=DNS Manager coordination quorum member
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=dnsmanager-etcd
+Group=dnsmanager-etcd
+ExecStart=/usr/local/lib/nsadmin/etcd/etcd --config-file=/etc/multitel/nsadmin-coordination/etcd.yaml
+StateDirectory=dnsmanager-etcd
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dnsmanager-etcd
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

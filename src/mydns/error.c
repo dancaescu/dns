@@ -146,12 +146,33 @@ _dnserror_internal(
     DebugX("error", 1, _("%s: dnserror(): %s %s from %s:%u"),
 	   desctask(t), mydns_rcode_str(rcode), err_reason_str(t, reason), filename, lineno);
 #endif
+    Warnx(_("DEBUG dnserror: Building error reply for %s, rcode=%d"), t->qname, rcode);
     t->hdr.rcode = rcode;
+    t->hdr.qr = 1;  /* This is a response */
+    t->hdr.aa = 0;  /* Not authoritative for error */
+    t->hdr.ra = (rcode == DNS_RCODE_REFUSED) ? 0 : 1;  /* Recursion NOT available if REFUSED */
+
+    /* Initialize reply buffer if needed and build error response */
+    if (!t->reply) {
+      Warnx(_("DEBUG dnserror: Initializing reply buffer"));
+      if (reply_init(t) < 0) {
+        Warnx(_("DEBUG dnserror: ERROR - reply_init() failed"));
+        t->status = NEED_WRITE;
+        t->reason = reason;
+        return (TASK_CONTINUE);
+      }
+    }
+
+    /* Build error response using build_reply with empty RR list */
+    build_reply(t, 1);
+    Warnx(_("DEBUG dnserror: Error reply built via build_reply, len=%zu"), t->replylen);
+
     t->status = NEED_WRITE;
     t->reason = reason;
   }
 
-  return (TASK_FAILED);
+  /* Return TASK_CONTINUE to allow the write to happen */
+  return (TASK_CONTINUE);
 }
 /*--- _dnserror_internal() ----------------------------------------------------------------------*/
 

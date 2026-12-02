@@ -21,16 +21,16 @@
 #include <time.h>
 
 /* Maximum sizes */
-#define MEMZONE_MAX_ZONES 10000        /* Maximum number of zones */
-#define MEMZONE_MAX_RECORDS 1000000    /* Maximum total records across all zones */
-#define MEMZONE_MAX_ACL_RULES 10000    /* Maximum access control rules */
+#define MEMZONE_MAX_ZONES 1000         /* Maximum number of zones (masters only need a small pool) */
+#define MEMZONE_MAX_RECORDS 50000      /* Maximum total records across all zones */
+#define MEMZONE_MAX_ACL_RULES 1000     /* Maximum access control rules */
 #define MEMZONE_HASH_SIZE 65536        /* Hash table size for record lookup */
 #define MEMZONE_NAME_MAX 256           /* Maximum name length */
 #define MEMZONE_DATA_MAX 1024          /* Maximum record data length */
 
 /* Shared memory file path */
 #define MEMZONE_SHM_PATH "/mydns-zones"
-#define MEMZONE_SHM_SIZE (256 * 1024 * 1024)  /* 256MB shared memory */
+#define MEMZONE_SHM_SIZE (128 * 1024 * 1024)  /* 128MB shared memory for memzone/ACLs */
 
 /* Memory-based SOA record */
 typedef struct mem_soa {
@@ -44,6 +44,7 @@ typedef struct mem_soa {
     uint32_t expire;                   /* Expire time */
     uint32_t minimum;                  /* Minimum TTL */
     uint32_t ttl;                      /* Default TTL */
+    uint32_t use_geoip;                /* GeoIP enabled flag */
     time_t updated;                    /* Last update timestamp */
     int active;                        /* Is zone active? */
 } mem_soa_t;
@@ -148,6 +149,14 @@ memzone_ctx_t *memzone_init(int create);
  * @param ctx Memory zone context
  */
 void memzone_free(memzone_ctx_t *ctx);
+
+/**
+ * Detach from shared memory without tearing down shared locks.
+ * Use when other processes still rely on the memzone.
+ *
+ * @param ctx Memory zone context
+ */
+void memzone_detach(memzone_ctx_t *ctx);
 
 /**
  * Add or update a zone in memory

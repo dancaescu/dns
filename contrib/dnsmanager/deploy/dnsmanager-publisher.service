@@ -1,0 +1,28 @@
+[Unit]
+Description=DNS Manager local DNSSEC publication
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dnsmanager-publisher
+Group=dnsmanager-publisher
+WorkingDirectory=/var/www/nsadmin.multitel.net/server
+Environment=NODE_ENV=production
+Environment=DNSMANAGER_DATABASE_CONFIG=/etc/multitel/dnsmanager-publisher-database.ini
+Environment=DNSMANAGER_COORDINATION_CONFIG=/etc/multitel/dnsmanager-publisher-coordination.json
+Environment=DNSMANAGER_SIGNER_CONFIG=/etc/multitel/dnsmanager-signer.json
+ExecStart=/usr/bin/flock --nonblock /run/dnsmanager-publisher/publisher.lock /usr/bin/node /var/www/nsadmin.multitel.net/server/dist/worker-main.js --publisher
+RuntimeDirectory=dnsmanager-publisher
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

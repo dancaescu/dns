@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import fetch from "node-fetch";
+import { RowDataPacket } from "mysql2";
 import { execute, query, withTransaction } from "./db.js";
 
 interface CloudflareConfig {
@@ -14,6 +15,36 @@ interface ZoneRow {
   id: number;
   cf_zone_id: string;
   cf_account_id: string;
+}
+
+interface CloudflareRecordRow extends RowDataPacket {
+  id: number;
+  cf_record_id: string | null;
+  record_type: string | null;
+  name: string | null;
+  content: string | null;
+  ttl: number | null;
+  proxied: number | null;
+  priority: number | null;
+  data: string | null;
+  modified_on: string | null;
+  comment: string | null;
+  tags: string | null;
+}
+
+interface NormalizedCloudflareRecord {
+  zoneId: number;
+  cfRecordId: string;
+  recordType: string | null;
+  name: string | null;
+  content: string | null;
+  ttl: number | null;
+  proxied: number | null;
+  priority: number | null;
+  data: string;
+  modifiedOn: string | null;
+  comment: string | null;
+  tags: string | null;
 }
 
 const CONFIG_PATH = process.env.CLOUDFLARE_CONFIG || "/etc/mydns/cloudflare.ini";
@@ -154,6 +185,173 @@ async function fetchZoneRow(localZoneId: number): Promise<ZoneRow> {
   return rows[0];
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : stableStringify(item))).join(",")}]`;
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(",")}}`;
+}
+
+function normalizeModifiedOn(value: unknown): string | null {
+  if (!value) {
+    return null;
+  }
+  const parsed = new Date(String(value));
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return parsed.toISOString().slice(0, 19).replace("T", " ");
+}
+
+function normalizeCloudflareRecord(localZoneId: number, record: any): NormalizedCloudflareRecord | null {
+  if (!record?.id) {
+    return null;
+  }
+  const tags = Array.isArray(record.tags) ? record.tags.join(",") : null;
+  return {
+    zoneId: localZoneId,
+    cfRecordId: String(record.id),
+    recordType: record.type ?? null,
+    name: record.name ?? null,
+    content: record.content ?? null,
+    ttl: record.ttl ?? null,
+    proxied: typeof record.proxied === "boolean" ? (record.proxied ? 1 : 0) : null,
+    priority: record.priority ?? null,
+    data: stableStringify(record),
+    modifiedOn: normalizeModifiedOn(record.modified_on),
+    comment: record.comment ?? null,
+    tags,
+  };
+}
+
+function cloudflareRecordChanged(existing: CloudflareRecordRow, next: NormalizedCloudflareRecord): boolean {
+  return (
+    existing.record_type !== next.recordType ||
+    existing.name !== next.name ||
+    existing.content !== next.content ||
+    existing.ttl !== next.ttl ||
+    existing.proxied !== next.proxied ||
+    existing.priority !== next.priority ||
+    existing.data !== next.data ||
+    existing.modified_on !== next.modifiedOn ||
+    existing.comment !== next.comment ||
+    existing.tags !== next.tags
+  );
+}
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const batches: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    batches.push(items.slice(index, index + size));
+  }
+  return batches;
+}
+
+async function syncCloudflareRecords(
+  conn: any,
+  localZoneId: number,
+  records: any[],
+  mode: SyncMode,
+) {
+  const [existingRows] = (await conn.query(
+    `SELECT
+        id,
+        cf_record_id,
+        record_type,
+        name,
+        content,
+        ttl,
+        proxied,
+        priority,
+        data,
+        DATE_FORMAT(modified_on, '%Y-%m-%d %H:%i:%s') AS modified_on,
+        comment,
+        tags
+      FROM cloudflare_records
+      WHERE zone_id = ?`,
+    [localZoneId],
+  )) as [CloudflareRecordRow[], unknown];
+
+  const existingByCfId = new Map<string, CloudflareRecordRow>();
+  for (const row of existingRows) {
+    if (row.cf_record_id) {
+      existingByCfId.set(String(row.cf_record_id), row);
+    }
+  }
+
+  const desiredByCfId = new Map<string, NormalizedCloudflareRecord>();
+  for (const record of records) {
+    const normalized = normalizeCloudflareRecord(localZoneId, record);
+    if (normalized) {
+      desiredByCfId.set(normalized.cfRecordId, normalized);
+    }
+  }
+
+  const upserts: NormalizedCloudflareRecord[] = [];
+  for (const normalized of desiredByCfId.values()) {
+    const existing = existingByCfId.get(normalized.cfRecordId);
+    if (!existing || cloudflareRecordChanged(existing, normalized)) {
+      upserts.push(normalized);
+    }
+  }
+
+  if (mode === "pull-clean") {
+    const deleteIds = existingRows
+      .filter((row) => !row.cf_record_id || !desiredByCfId.has(String(row.cf_record_id)))
+      .map((row) => row.id);
+    for (const batch of chunk(deleteIds, 500)) {
+      const placeholders = batch.map(() => "?").join(",");
+      await conn.execute(`DELETE FROM cloudflare_records WHERE id IN (${placeholders})`, batch);
+    }
+  }
+
+  for (const batch of chunk(upserts, 200)) {
+    if (!batch.length) {
+      continue;
+    }
+    const placeholders = batch.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",");
+    const params = batch.flatMap((record) => [
+      record.zoneId,
+      record.cfRecordId,
+      record.recordType,
+      record.name,
+      record.content,
+      record.ttl,
+      record.proxied,
+      record.priority,
+      record.data,
+      record.modifiedOn,
+      record.comment,
+      record.tags,
+    ]);
+    await conn.execute(
+      `INSERT INTO cloudflare_records
+        (zone_id, cf_record_id, record_type, name, content, ttl, proxied, priority, data, modified_on, comment, tags)
+       VALUES ${placeholders}
+       ON DUPLICATE KEY UPDATE
+        record_type = VALUES(record_type),
+        name = VALUES(name),
+        content = VALUES(content),
+        ttl = VALUES(ttl),
+        proxied = VALUES(proxied),
+        priority = VALUES(priority),
+        data = VALUES(data),
+        modified_on = VALUES(modified_on),
+        comment = VALUES(comment),
+        tags = VALUES(tags),
+        updated_at = NOW()`,
+      params,
+    );
+  }
+}
+
 export type SyncMode = "pull-clean" | "pull-keep" | "pull-push";
 
 export async function syncZone(localZoneId: number, mode: SyncMode = "pull-clean") {
@@ -211,57 +409,20 @@ export async function syncZone(localZoneId: number, mode: SyncMode = "pull-clean
       }
     }
 
-    if (mode === "pull-clean") {
-      // Delete all local records and replace with Cloudflare records
-      await conn.execute("DELETE FROM cloudflare_records WHERE zone_id = ?", [localZoneId]);
-    } else if (mode === "pull-keep" || mode === "pull-push") {
-      // Delete only records that exist in Cloudflare (we'll re-insert them)
-      const cfIds = records.map((r: any) => r.id);
-      if (cfIds.length > 0) {
-        const placeholders = cfIds.map(() => "?").join(",");
-        await conn.execute(
-          `DELETE FROM cloudflare_records WHERE zone_id = ? AND cf_record_id IN (${placeholders})`,
-          [localZoneId, ...cfIds],
-        );
-      }
-    }
-
-    // Insert/update records from Cloudflare
-    for (const record of records) {
-      const tags = Array.isArray(record.tags) ? record.tags.join(",") : null;
-      await conn.execute(
-        `INSERT INTO cloudflare_records
-          (zone_id, cf_record_id, record_type, name, content, ttl, proxied, priority, data, modified_on, comment, tags)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          localZoneId,
-          record.id,
-          record.type,
-          record.name,
-          record.content,
-          record.ttl,
-          typeof record.proxied === "boolean" ? (record.proxied ? 1 : 0) : null,
-          record.priority ?? null,
-          JSON.stringify(record),
-          record.modified_on ? new Date(record.modified_on) : null,
-          record.comment ?? null,
-          tags,
-        ],
-      );
-    }
+    await syncCloudflareRecords(conn, localZoneId, records, mode);
 
     // Handle load balancers (always replace)
     await conn.execute("DELETE FROM cloudflare_load_balancers WHERE zone_id = ?", [localZoneId]);
 
     // Get the account_id for fetching pool details
-    const [zoneAccountRows] = await conn.query<{ cf_account_id: string }>(
+    const [zoneAccountRows] = await conn.query<RowDataPacket[]>(
       `SELECT a.cf_account_id
        FROM cloudflare_zones z
        JOIN cloudflare_accounts a ON a.id = z.account_id
        WHERE z.id = ?`,
       [localZoneId]
     );
-    const cfAccountId = zoneAccountRows[0]?.cf_account_id;
+    const cfAccountId = (zoneAccountRows[0] as any)?.cf_account_id;
 
     for (const lb of lbs) {
       const [lbResult] = await conn.execute(

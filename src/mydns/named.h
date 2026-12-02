@@ -45,6 +45,10 @@ typedef struct _named_queue *QUEUEP;
 #	include <netdb.h>
 #endif
 
+#ifndef DEBUG_ENABLED
+#define DEBUG_ENABLED 0
+#endif
+
 
 /* The alarm function runs every ALARM_INTERVAL seconds */
 #define		ALARM_INTERVAL		15
@@ -213,6 +217,17 @@ extern int		name_servers2ip(TASK *, ARRAY *, ARRAY *, ARRAY *);
 
 /* queue.c */
 extern QUEUE		*queue_init(char *, char *);
+
+/* zone-masters.c */
+extern void		load_zone_masters(const char *);
+struct zone_master_host;
+extern const char	*find_zone_master(const char *query_name, int *port,
+                                       char *matched_zone, size_t matched_zone_len,
+                                       struct zone_master_host **host_out,
+                                       int *host_count_out);
+extern int		is_authoritative_forward_zone(const char *);
+extern void		zone_master_mark_success(const char *zone, const char *ip, int port);
+extern void		zone_master_mark_failure(const char *zone, const char *ip, int port);
 extern void		queue_stats(void);
 extern int		_enqueue(QUEUE **, TASK *, const char *, unsigned int);
 extern void		_dequeue(QUEUE **, TASK *, const char *, unsigned int);

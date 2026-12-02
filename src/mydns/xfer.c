@@ -20,6 +20,7 @@
 #include "mydnsutil.h"
 #include "../lib/axfr.h"
 #include "../lib/memzone.h"
+#include "../lib/zone-masters-conf.h"
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -113,23 +114,8 @@ static int transfer_zone(SQL *db, axfr_zone_t *zone) {
               result.error_message ? result.error_message : "Unknown error");
     }
 
-    /* Log transfer result */
+    /* Log transfer result (optional DB) */
     axfr_log_transfer(db, zone, &result);
-
-    /* Update last_transfer timestamp */
-    if (result.status == AXFR_SUCCESS) {
-        char query[256];
-        snprintf(query, sizeof(query),
-            "UPDATE zone_masters SET last_transfer = NOW(), transfer_failures = 0 "
-            "WHERE zone_id = %d", zone->zone_id);
-        sql_query(db, query, strlen(query));
-    } else {
-        char query[256];
-        snprintf(query, sizeof(query),
-            "UPDATE zone_masters SET transfer_failures = transfer_failures + 1 "
-            "WHERE zone_id = %d", zone->zone_id);
-        sql_query(db, query, strlen(query));
-    }
 
     /* Free error message */
     if (result.error_message) {
@@ -166,10 +152,9 @@ static int transfer_all_zones(SQL *db) {
             break;
         }
 
-        /* Check if zone needs transfer (based on SOA serial) */
+        /* Optional serial check; on failure still attempt AXFR to avoid missing updates */
         if (axfr_check_serial(&zones[i]) < 0) {
-            Warnx(_("Failed to check serial for zone: %s"), zones[i].zone_name);
-            continue;
+            Warnx(_("Serial check failed for zone: %s - proceeding with AXFR"), zones[i].zone_name);
         }
 
         /* Perform transfer */
@@ -177,12 +162,7 @@ static int transfer_all_zones(SQL *db) {
             success_count++;
         }
 
-        /* Update last_check timestamp */
-        char query[256];
-        snprintf(query, sizeof(query),
-            "UPDATE zone_masters SET last_check = NOW() WHERE zone_id = %d",
-            zones[i].zone_id);
-        sql_query(db, query, strlen(query));
+        /* Do not update shared DB last_check to avoid interfering with other slaves */
 
         /* Free zone data */
         axfr_free_zone(&zones[i]);
@@ -355,9 +335,7 @@ int main(int argc, char **argv) {
     }
 
     /* Load configuration */
-    if (load_config() < 0) {
-        Err(_("Failed to load configuration from %s"), config_file);
-    }
+    load_config();
 
     /* Set up signal handlers */
     signal(SIGTERM, signal_handler);
@@ -369,23 +347,43 @@ int main(int argc, char **argv) {
         Err(_("Failed to initialize AXFR module"));
     }
 
-    /* Initialize in-memory zone storage (create new shared memory) */
+    /* Initialize in-memory zone storage (attach if exists, else create) */
     Notice(_("Initializing memzone..."));
-    Memzone = memzone_init(1);  /* 1 = create new shared memory */
+    Memzone = memzone_init(0);  /* try attach */
+    if (!Memzone) {
+        Notice(_("No existing memzone found, creating new shared memory"));
+        Memzone = memzone_init(1);
+    }
     if (!Memzone) {
         Err(_("Failed to initialize memzone - cannot run as AXFR transfer daemon"));
     }
     Notice(_("Memzone initialized successfully"));
 
-    /* Connect to database */
-    db = sql_open(SQL_ZERO_IS_NULL);
-    if (!db) {
-        Err(_("Failed to connect to database"));
+    /* Database optional; if unavailable we run purely from zone-masters.conf */
+#if USE_MYSQL || USE_PGSQL
+    {
+        const char *no_database = conf_get(&Conf, "no-database", NULL);
+        int want_db = !(no_database && (strcasecmp(no_database, "yes") == 0 ||
+                                        strcasecmp(no_database, "true") == 0 ||
+                                        strcmp(no_database, "1") == 0));
+        if (want_db) {
+            const char *user = conf_get(&Conf, "db-user", NULL);
+            const char *password = conf_get(&Conf, "db-password", NULL);
+            const char *host = conf_get(&Conf, "db-host", NULL);
+            const char *database = conf_get(&Conf, "database", NULL);
+            sql_open(user, password, host, database);
+            db = sql;
+        }
     }
+#endif
 
-    /* Load ACL rules from database into memzone */
-    int acl_count = memzone_load_acl_from_db(Memzone, db);
-    Notice(_("Loaded %d ACL rules into memzone"), acl_count);
+    /* Load ACL rules from database into memzone (if DB available) */
+    if (db) {
+        int acl_count = memzone_load_acl_from_db(Memzone, db);
+        Notice(_("Loaded %d ACL rules into memzone"), acl_count);
+    } else {
+        Notice(_("Database unavailable; skipping ACL load into memzone"));
+    }
 
     Notice(_("mydns-xfer starting (version %s)"), PACKAGE_VERSION);
     if (daemon_mode) {
@@ -409,8 +407,12 @@ int main(int argc, char **argv) {
     /* Cleanup */
     Notice(_("mydns-xfer shutting down"));
 
+    /* Skip explicit teardown to avoid disrupting shared mem or shared locks.
+     * Process exit will release mappings/file descriptors. */
+    return 0;
+
     if (Memzone) {
-        memzone_free(Memzone);
+        memzone_detach(Memzone);
         Memzone = NULL;
     }
 

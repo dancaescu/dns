@@ -4,14 +4,12 @@ import { AuthenticatedRequest } from "./types.js";
 
 export async function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
-  console.log("[middleware] Auth header:", header ? header.substring(0, 30) + "..." : "MISSING");
 
   if (!header || !header.startsWith("Bearer ")) {
     return res.status(401).json({ message: "Missing authorization header" });
   }
 
   const sessionToken = header.slice(7);
-  console.log("[middleware] Extracted token:", sessionToken.substring(0, 20) + "...");
 
   try {
     const session = await getSession(sessionToken);
@@ -28,7 +26,7 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     };
     return next();
   } catch (error) {
-    console.error("[middleware] Authentication error:", error);
+    console.error("[middleware] Authentication lookup failed");
     return res.status(401).json({ message: "Invalid or expired token" });
   }
 }

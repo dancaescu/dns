@@ -3,10 +3,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
-import { Select } from "../components/ui/select";
 import { apiRequest } from "../lib/api";
 import { Layout } from "../components/Layout";
-import { Trash2, Plus, Edit2, Save, X, Shield, Database } from "lucide-react";
+import { toast, ToastContainer } from "../components/ui/toast";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
+import { Trash2, Plus, Edit2, Save, Shield, Database } from "lucide-react";
 
 interface User {
   id: number;
@@ -37,12 +38,50 @@ interface CacheConfig {
   upstream_servers: string;
 }
 
-export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+function parseIpv4(value: string): number[] | null {
+  const parts = value.split(".");
+  if (parts.length !== 4) return null;
+  const numbers = parts.map((part) => Number(part));
+  if (numbers.some((num) => Number.isNaN(num) || num < 0 || num > 255)) return null;
+  return numbers;
+}
+
+function compareIp(a: string, b: string): number {
+  const a4 = parseIpv4(a);
+  const b4 = parseIpv4(b);
+  if (a4 && b4) {
+    for (let i = 0; i < 4; i += 1) {
+      if (a4[i] !== b4[i]) return a4[i] - b4[i];
+    }
+    return 0;
+  }
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function ACLManagement({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   const [rules, setRules] = useState<ACLRule[]>([]);
   const [loading, setLoading] = useState(false);
-  const [showAddForm, setShowAddForm] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<"acl" | "cache">("acl");
+  const [filterText, setFilterText] = useState("");
+  const [filterTarget, setFilterTarget] = useState("all");
+  const [filterType, setFilterType] = useState("all");
+  const [filterAction, setFilterAction] = useState("all");
+  const [filterEnabled, setFilterEnabled] = useState("all");
+  const [ruleDialogOpen, setRuleDialogOpen] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [ruleToDelete, setRuleToDelete] = useState<ACLRule | null>(null);
+  const [bulkDeleteDialogOpen, setBulkDeleteDialogOpen] = useState(false);
+  const [selectedRuleIds, setSelectedRuleIds] = useState<Set<number>>(new Set());
+  const [deleteInProgress, setDeleteInProgress] = useState(false);
 
   // ACL Form State
   const [formData, setFormData] = useState({
@@ -106,33 +145,75 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
           method: "PUT",
           body: JSON.stringify(payload),
         });
-        alert("ACL rule updated successfully");
+        setRules((prev) =>
+          prev.map((rule) =>
+            rule.id === editingId
+              ? {
+                  ...rule,
+                  ...payload,
+                  description: payload.description || null,
+                  enabled: payload.enabled,
+                  updated_at: new Date().toISOString(),
+                }
+              : rule
+          )
+        );
+        toast.success("ACL rule updated successfully");
       } else {
-        await apiRequest("/acl", {
+        const response = await apiRequest<{ id: number }>("/acl", {
           method: "POST",
           body: JSON.stringify(payload),
         });
-        alert("ACL rule created successfully");
+        const now = new Date().toISOString();
+        setRules((prev) => [
+          ...prev,
+          {
+            id: response.id,
+            target: payload.target,
+            type: payload.type,
+            value: payload.value,
+            action: payload.action,
+            description: payload.description || null,
+            priority: payload.priority,
+            enabled: payload.enabled,
+            created_at: now,
+            updated_at: now,
+          },
+        ]);
+        toast.success("ACL rule created successfully");
       }
 
       resetForm();
-      await loadRules();
     } catch (error: any) {
-      alert(error.message || "Failed to save ACL rule");
+      toast.error(error.message || "Failed to save ACL rule");
     } finally {
       setLoading(false);
     }
   }
 
-  async function handleDelete(id: number) {
-    if (!confirm("Are you sure you want to delete this ACL rule?")) return;
+  function handleDelete(rule: ACLRule) {
+    setRuleToDelete(rule);
+    setDeleteDialogOpen(true);
+  }
 
+  async function confirmDelete() {
+    if (!ruleToDelete) return;
     try {
-      await apiRequest(`/acl/${id}`, { method: "DELETE" });
-      alert("ACL rule deleted successfully");
-      await loadRules();
-    } catch (error) {
-      alert("Failed to delete ACL rule");
+      setDeleteInProgress(true);
+      await apiRequest(`/acl/${ruleToDelete.id}`, { method: "DELETE" });
+      toast.success("ACL rule deleted successfully");
+      setDeleteDialogOpen(false);
+      setRuleToDelete(null);
+      setRules((prev) => prev.filter((rule) => rule.id !== ruleToDelete.id));
+      setSelectedRuleIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ruleToDelete.id);
+        return next;
+      });
+    } catch (error: any) {
+      toast.error(error.message || "Failed to delete ACL rule");
+    } finally {
+      setDeleteInProgress(false);
     }
   }
 
@@ -147,7 +228,7 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
       enabled: rule.enabled,
     });
     setEditingId(rule.id);
-    setShowAddForm(true);
+    setRuleDialogOpen(true);
   }
 
   function resetForm() {
@@ -161,7 +242,90 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
       enabled: true,
     });
     setEditingId(null);
-    setShowAddForm(false);
+    setRuleDialogOpen(false);
+  }
+
+  function openNewRuleDialog() {
+    setFormData({
+      target: "system",
+      type: "ip",
+      value: "",
+      action: "deny",
+      description: "",
+      priority: "100",
+      enabled: true,
+    });
+    setEditingId(null);
+    setRuleDialogOpen(true);
+  }
+
+  function toggleSelectRule(id: number, checked: boolean) {
+    setSelectedRuleIds((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  function toggleSelectVisible() {
+    const allSelected =
+      sortedRules.length > 0 && sortedRules.every((rule) => selectedRuleIds.has(rule.id));
+    setSelectedRuleIds((prev) => {
+      const next = new Set(prev);
+      for (const rule of sortedRules) {
+        if (allSelected) {
+          next.delete(rule.id);
+        } else {
+          next.add(rule.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  async function confirmBulkDelete() {
+    const ids = Array.from(selectedRuleIds);
+    if (!ids.length) {
+      setBulkDeleteDialogOpen(false);
+      return;
+    }
+    try {
+      setDeleteInProgress(true);
+      const results = await Promise.allSettled(
+        ids.map((id) => apiRequest(`/acl/${id}`, { method: "DELETE" }))
+      );
+      const succeeded: number[] = [];
+      const failed: number[] = [];
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          succeeded.push(ids[index]);
+        } else {
+          failed.push(ids[index]);
+        }
+      });
+
+      if (succeeded.length) {
+        setRules((prev) => prev.filter((rule) => !succeeded.includes(rule.id)));
+        setSelectedRuleIds((prev) => {
+          const next = new Set(prev);
+          for (const id of succeeded) {
+            next.delete(id);
+          }
+          return next;
+        });
+        toast.success(`Deleted ${succeeded.length} ACL rule${succeeded.length === 1 ? "" : "s"}.`);
+      }
+      if (failed.length) {
+        toast.error(`Failed to delete ${failed.length} ACL rule${failed.length === 1 ? "" : "s"}.`);
+      }
+    } finally {
+      setDeleteInProgress(false);
+      setBulkDeleteDialogOpen(false);
+    }
   }
 
   async function handleSaveCacheConfig(e: React.FormEvent) {
@@ -196,8 +360,228 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
     asn: "ASN",
   };
 
+  const filteredRules = rules.filter((rule) => {
+    if (filterTarget !== "all" && rule.target !== filterTarget) return false;
+    if (filterType !== "all" && rule.type !== filterType) return false;
+    if (filterAction !== "all" && rule.action !== filterAction) return false;
+    if (filterEnabled !== "all") {
+      const wantEnabled = filterEnabled === "enabled";
+      if (rule.enabled !== wantEnabled) return false;
+    }
+    if (filterText.trim()) {
+      const haystack = [
+        rule.target,
+        rule.type,
+        rule.value,
+        rule.action,
+        rule.description || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(filterText.trim().toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  const sortedRules = [...filteredRules].sort((a, b) => {
+    const byValue = compareIp(a.value, b.value);
+    if (byValue !== 0) return byValue;
+    const byTarget = a.target.localeCompare(b.target);
+    if (byTarget !== 0) return byTarget;
+    const byType = a.type.localeCompare(b.type);
+    if (byType !== 0) return byType;
+    return a.id - b.id;
+  });
+
   return (
-    <Layout onLogout={onLogout} user={user}>
+    <Layout onLogout={onLogout} user={user} onImpersonate={onImpersonate}>
+      <ToastContainer />
+      <Dialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          setDeleteDialogOpen(open);
+          if (!open) setRuleToDelete(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete ACL rule?</DialogTitle>
+            <DialogDescription>
+              This action permanently removes the rule and cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          {ruleToDelete && (
+            <div className="rounded-md border bg-gray-50 px-3 py-2 text-sm mb-2">
+              <div className="font-medium">
+                {ruleToDelete.action.toUpperCase()} {ruleToDelete.type.toUpperCase()} {ruleToDelete.value}
+              </div>
+              <div className="text-gray-600">
+                Target: {targetLabels[ruleToDelete.target] || ruleToDelete.target}
+              </div>
+              {ruleToDelete.description && (
+                <div className="text-gray-600">Note: {ruleToDelete.description}</div>
+              )}
+            </div>
+          )}
+          <DialogFooter className="mt-6">
+            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={confirmDelete} disabled={deleteInProgress}>
+              Delete Rule
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={ruleDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            resetForm();
+          } else {
+            setRuleDialogOpen(true);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{editingId ? "Edit ACL Rule" : "Add New ACL Rule"}</DialogTitle>
+            <DialogDescription>
+              Define access control rules for the selected target and type.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <Label htmlFor="target">Target</Label>
+                <select
+                  id="target"
+                  value={formData.target}
+                  onChange={(e) => setFormData({ ...formData, target: e.target.value })}
+                  className="w-full px-3 py-2 border rounded-md"
+                >
+                  <option value="system">System-wide</option>
+                  <option value="master">Master Zones</option>
+                  <option value="slave">Slave Zones</option>
+                  <option value="cache">DNS Caching</option>
+                  <option value="webui">Web UI</option>
+                  <option value="doh">DNS over HTTPS</option>
+                </select>
+              </div>
+
+              <div>
+                <Label htmlFor="type">Type</Label>
+                <select
+                  id="type"
+                  value={formData.type}
+                  onChange={(e) => setFormData({ ...formData, type: e.target.value })}
+                  className="w-full px-3 py-2 border rounded-md"
+                >
+                  <option value="ip">IP Address</option>
+                  <option value="network">Network (CIDR)</option>
+                  <option value="country">Country Code</option>
+                  <option value="asn">ASN</option>
+                </select>
+              </div>
+
+              <div>
+                <Label htmlFor="value">Value</Label>
+                <Input
+                  id="value"
+                  value={formData.value}
+                  onChange={(e) => setFormData({ ...formData, value: e.target.value })}
+                  placeholder={
+                    formData.type === "ip"
+                      ? "192.168.1.1"
+                      : formData.type === "network"
+                      ? "192.168.0.0/24"
+                      : formData.type === "country"
+                      ? "US"
+                      : "AS15169"
+                  }
+                  required
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="action">Action</Label>
+                <select
+                  id="action"
+                  value={formData.action}
+                  onChange={(e) => setFormData({ ...formData, action: e.target.value })}
+                  className="w-full px-3 py-2 border rounded-md"
+                >
+                  <option value="allow">Allow</option>
+                  <option value="deny">Deny</option>
+                </select>
+              </div>
+
+              <div>
+                <Label htmlFor="priority">Priority</Label>
+                <Input
+                  id="priority"
+                  type="number"
+                  value={formData.priority}
+                  onChange={(e) => setFormData({ ...formData, priority: e.target.value })}
+                  min="1"
+                  max="1000"
+                />
+                <p className="text-xs text-gray-500 mt-1">Lower numbers = higher priority</p>
+              </div>
+
+              <div className="flex items-center space-x-2">
+                <input
+                  type="checkbox"
+                  id="enabled"
+                  checked={formData.enabled}
+                  onChange={(e) => setFormData({ ...formData, enabled: e.target.checked })}
+                  className="rounded"
+                />
+                <Label htmlFor="enabled">Enabled</Label>
+              </div>
+            </div>
+
+            <div>
+              <Label htmlFor="description">Description (Optional)</Label>
+              <Input
+                id="description"
+                value={formData.description}
+                onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                placeholder="e.g., Block spam network"
+              />
+            </div>
+
+            <DialogFooter className="mt-6">
+              <Button type="button" variant="outline" onClick={resetForm}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={loading}>
+                <Save className="mr-2 h-4 w-4" />
+                {editingId ? "Update Rule" : "Create Rule"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={bulkDeleteDialogOpen} onOpenChange={setBulkDeleteDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete selected ACL rules?</DialogTitle>
+            <DialogDescription>
+              This action permanently removes {selectedRuleIds.size} rule
+              {selectedRuleIds.size === 1 ? "" : "s"}.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="mt-6">
+            <Button variant="outline" onClick={() => setBulkDeleteDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={confirmBulkDelete} disabled={deleteInProgress}>
+              Delete Rules
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <div className="space-y-6">
         <div className="flex items-center justify-between">
           <div>
@@ -237,166 +621,150 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
         {/* ACL Rules Tab */}
         {activeTab === "acl" && (
           <>
-            <div className="flex justify-between items-center">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <Button
-                onClick={() => setShowAddForm(!showAddForm)}
-                variant={showAddForm ? "outline" : "default"}
+                onClick={openNewRuleDialog}
+                variant="default"
               >
-                {showAddForm ? (
-                  <>
-                    <X className="mr-2 h-4 w-4" />
-                    Cancel
-                  </>
-                ) : (
-                  <>
-                    <Plus className="mr-2 h-4 w-4" />
-                    Add ACL Rule
-                  </>
-                )}
+                <Plus className="mr-2 h-4 w-4" />
+                Add ACL Rule
               </Button>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-sm text-gray-600">
+                  <input
+                    type="checkbox"
+                    checked={
+                      sortedRules.length > 0 &&
+                      sortedRules.every((rule) => selectedRuleIds.has(rule.id))
+                    }
+                    onChange={toggleSelectVisible}
+                    className="rounded"
+                    disabled={sortedRules.length === 0}
+                  />
+                  Select visible
+                </label>
+                {selectedRuleIds.size > 0 && (
+                  <span className="text-sm text-gray-500">
+                    Selected: {selectedRuleIds.size}
+                  </span>
+                )}
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setBulkDeleteDialogOpen(true)}
+                  disabled={selectedRuleIds.size === 0}
+                >
+                  Delete Selected
+                </Button>
+              </div>
             </div>
-
-            {showAddForm && (
-              <Card>
-                <CardHeader>
-                  <CardTitle>{editingId ? "Edit ACL Rule" : "Add New ACL Rule"}</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <form onSubmit={handleSubmit} className="space-y-4">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <Label htmlFor="target">Target</Label>
-                        <select
-                          id="target"
-                          value={formData.target}
-                          onChange={(e) => setFormData({ ...formData, target: e.target.value })}
-                          className="w-full px-3 py-2 border rounded-md"
-                        >
-                          <option value="system">System-wide</option>
-                          <option value="master">Master Zones</option>
-                          <option value="slave">Slave Zones</option>
-                          <option value="cache">DNS Caching</option>
-                          <option value="webui">Web UI</option>
-                          <option value="doh">DNS over HTTPS</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <Label htmlFor="type">Type</Label>
-                        <select
-                          id="type"
-                          value={formData.type}
-                          onChange={(e) => setFormData({ ...formData, type: e.target.value })}
-                          className="w-full px-3 py-2 border rounded-md"
-                        >
-                          <option value="ip">IP Address</option>
-                          <option value="network">Network (CIDR)</option>
-                          <option value="country">Country Code</option>
-                          <option value="asn">ASN</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <Label htmlFor="value">Value</Label>
-                        <Input
-                          id="value"
-                          value={formData.value}
-                          onChange={(e) => setFormData({ ...formData, value: e.target.value })}
-                          placeholder={
-                            formData.type === "ip"
-                              ? "192.168.1.1"
-                              : formData.type === "network"
-                              ? "192.168.0.0/24"
-                              : formData.type === "country"
-                              ? "US"
-                              : "AS15169"
-                          }
-                          required
-                        />
-                      </div>
-
-                      <div>
-                        <Label htmlFor="action">Action</Label>
-                        <select
-                          id="action"
-                          value={formData.action}
-                          onChange={(e) => setFormData({ ...formData, action: e.target.value })}
-                          className="w-full px-3 py-2 border rounded-md"
-                        >
-                          <option value="allow">Allow</option>
-                          <option value="deny">Deny</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <Label htmlFor="priority">Priority</Label>
-                        <Input
-                          id="priority"
-                          type="number"
-                          value={formData.priority}
-                          onChange={(e) => setFormData({ ...formData, priority: e.target.value })}
-                          min="1"
-                          max="1000"
-                        />
-                        <p className="text-xs text-gray-500 mt-1">Lower numbers = higher priority</p>
-                      </div>
-
-                      <div className="flex items-center space-x-2">
-                        <input
-                          type="checkbox"
-                          id="enabled"
-                          checked={formData.enabled}
-                          onChange={(e) => setFormData({ ...formData, enabled: e.target.checked })}
-                          className="rounded"
-                        />
-                        <Label htmlFor="enabled">Enabled</Label>
-                      </div>
-                    </div>
-
-                    <div>
-                      <Label htmlFor="description">Description (Optional)</Label>
-                      <Input
-                        id="description"
-                        value={formData.description}
-                        onChange={(e) => setFormData({ ...formData, description: e.target.value })}
-                        placeholder="e.g., Block spam network"
-                      />
-                    </div>
-
-                    <div className="flex space-x-2">
-                      <Button type="submit" disabled={loading}>
-                        <Save className="mr-2 h-4 w-4" />
-                        {editingId ? "Update Rule" : "Create Rule"}
-                      </Button>
-                      <Button type="button" variant="outline" onClick={resetForm}>
-                        Cancel
-                      </Button>
-                    </div>
-                  </form>
-                </CardContent>
-              </Card>
-            )}
 
             <Card>
               <CardHeader>
-                <CardTitle>ACL Rules ({rules.length})</CardTitle>
+                <CardTitle>Filters</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-6">
+                  <div className="md:col-span-2">
+                    <Label htmlFor="acl_filter">Search</Label>
+                    <Input
+                      id="acl_filter"
+                      value={filterText}
+                      onChange={(e) => setFilterText(e.target.value)}
+                      placeholder="IP, target, action, description..."
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="filter_target">Target</Label>
+                    <select
+                      id="filter_target"
+                      value={filterTarget}
+                      onChange={(e) => setFilterTarget(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-md"
+                    >
+                      <option value="all">All</option>
+                      <option value="system">System-wide</option>
+                      <option value="master">Master Zones</option>
+                      <option value="slave">Slave Zones</option>
+                      <option value="cache">DNS Caching</option>
+                      <option value="webui">Web UI</option>
+                      <option value="doh">DNS over HTTPS</option>
+                    </select>
+                  </div>
+                  <div>
+                    <Label htmlFor="filter_type">Type</Label>
+                    <select
+                      id="filter_type"
+                      value={filterType}
+                      onChange={(e) => setFilterType(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-md"
+                    >
+                      <option value="all">All</option>
+                      <option value="ip">IP Address</option>
+                      <option value="network">Network (CIDR)</option>
+                      <option value="country">Country Code</option>
+                      <option value="asn">ASN</option>
+                    </select>
+                  </div>
+                  <div>
+                    <Label htmlFor="filter_action">Action</Label>
+                    <select
+                      id="filter_action"
+                      value={filterAction}
+                      onChange={(e) => setFilterAction(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-md"
+                    >
+                      <option value="all">All</option>
+                      <option value="allow">Allow</option>
+                      <option value="deny">Deny</option>
+                    </select>
+                  </div>
+                  <div>
+                    <Label htmlFor="filter_enabled">Status</Label>
+                    <select
+                      id="filter_enabled"
+                      value={filterEnabled}
+                      onChange={(e) => setFilterEnabled(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-md"
+                    >
+                      <option value="all">All</option>
+                      <option value="enabled">Enabled</option>
+                      <option value="disabled">Disabled</option>
+                    </select>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>
+                  ACL Rules ({sortedRules.length} of {rules.length})
+                </CardTitle>
               </CardHeader>
               <CardContent>
                 {loading ? (
                   <div className="text-center py-8">Loading...</div>
-                ) : rules.length === 0 ? (
+                ) : sortedRules.length === 0 ? (
                   <div className="text-center py-8 text-muted-foreground">
-                    No ACL rules configured. Click "Add ACL Rule" to create one.
+                    No ACL rules match the current filters.
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {rules.map((rule) => (
+                    {sortedRules.map((rule) => (
                       <div
                         key={rule.id}
                         className={`border rounded-lg p-4 ${rule.enabled ? "" : "opacity-50"}`}
                       >
-                        <div className="flex items-start justify-between">
-                          <div className="flex-1">
+                        <div className="flex items-start justify-between gap-4">
+                          <div className="flex items-start gap-3 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={selectedRuleIds.has(rule.id)}
+                              onChange={(e) => toggleSelectRule(rule.id, e.target.checked)}
+                              className="mt-1 rounded"
+                            />
+                            <div className="flex-1">
                             <div className="flex items-center space-x-2 mb-2">
                               <span className={`px-2 py-1 rounded text-xs font-medium ${
                                 rule.action === "allow"
@@ -424,6 +792,7 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
                             <p className="text-xs text-gray-400 mt-1">
                               Created: {new Date(rule.created_at).toLocaleString()}
                             </p>
+                            </div>
                           </div>
                           <div className="flex space-x-2">
                             <Button
@@ -436,7 +805,8 @@ export function ACLManagement({ onLogout, user }: { onLogout: () => void; user: 
                             <Button
                               size="sm"
                               variant="destructive"
-                              onClick={() => handleDelete(rule.id)}
+                              onClick={() => handleDelete(rule)}
+                              disabled={deleteInProgress}
                             >
                               <Trash2 className="h-4 w-4" />
                             </Button>

@@ -18,7 +18,7 @@
 ##	Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 ##
 
-AC_INIT(mydns, [1.3.0], [support@multitel.net])
+AC_INIT(mydns, [1.3.1-multitel2], [support@multitel.net])
 AC_USE_SYSTEM_EXTENSIONS
 AC_PREREQ([2.60])
 AC_COPYRIGHT([Portions of this script are Copyright 2002-2005 Don Moore  2007-2009 Howard Wilkinson  2025 Dan Caescu])
@@ -169,7 +169,11 @@ AC_OUTPUT
 
 echo
 echo "  ###"
+if test "$USE_DB_NAME" = "None (Recursive Resolver)"; then
+echo "  ###  MyDNS $PACKAGE_VERSION configured.  Operating as recursive resolver (no database)."
+else
 echo "  ###  MyDNS $PACKAGE_VERSION configured.  Using $USE_DB_NAME database."
+fi
 echo "  ###"
 echo "  ###  Type \"make\" to build, then \"make install\" to install."
 echo "  ###"

@@ -49,6 +49,8 @@ typedef struct _cnode								/* A cache node */
 
 	dns_qtype_t		type;						/* Record type */
 	int			protocol;					/* Protocol used (SOCK_DGRAM/SOCK_STREAM) */
+	int edns_present, dnssec_do;
+	uint16_t edns_udp_size;
 
 	char			name[DNS_MAXNAMELEN + 1];			/* The name to look up */
 	size_t			namelen;					/* strlen(name) */

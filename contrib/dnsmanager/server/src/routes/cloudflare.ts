@@ -3,6 +3,7 @@ import { z } from "zod";
 import { authenticate } from "../middleware.js";
 import { query, execute } from "../db.js";
 import { logAction } from "../auth.js";
+import { buildInClause, canAccessCloudflareZone, getZoneAccess } from "../zoneAccess.js";
 import {
   cloudflareCreateDnsRecord,
   cloudflareDeleteDnsRecord,
@@ -19,10 +20,36 @@ import {
 const router = Router();
 router.use(authenticate);
 
+async function ensureZoneAccess(req: any, res: any, zoneId: number): Promise<boolean> {
+  if (!Number.isInteger(zoneId)) {
+    res.status(400).json({ message: "Invalid zone id" });
+    return false;
+  }
+  const allowed = await canAccessCloudflareZone(req.user.id, req.user.role, zoneId);
+  if (!allowed) {
+    res.status(403).json({ message: "Access denied" });
+    return false;
+  }
+  return true;
+}
+
 router.get("/accounts", async (_req, res) => {
-  const [rows] = await query(
-    "SELECT id, cf_account_id, name, created_at, updated_at FROM cloudflare_accounts ORDER BY name ASC",
-  );
+  const req = _req as any;
+  const access = await getZoneAccess(req.user.id, req.user.role);
+  if (!access.allowAll && !access.cloudflareAll && access.accountIds.length === 0) {
+    return res.json([]);
+  }
+  const params: unknown[] = [];
+  let sql = "SELECT id, cf_account_id, name, created_at, updated_at FROM cloudflare_accounts";
+  if (!access.allowAll && !access.cloudflareAll) {
+    const clause = buildInClause("id", access.accountIds, params);
+    if (!clause) {
+      return res.json([]);
+    }
+    sql += ` WHERE ${clause}`;
+  }
+  sql += " ORDER BY name ASC";
+  const [rows] = await query(sql, params);
   res.json(rows);
 });
 
@@ -37,6 +64,10 @@ router.post("/zones", async (req, res) => {
   const parsed = createZoneSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ message: "Invalid request", issues: parsed.error.issues });
+  }
+  const access = await getZoneAccess((req as any).user.id, (req as any).user.role);
+  if (!access.allowAll && !access.cloudflareAll && !access.accountIds.includes(parsed.data.account_id)) {
+    return res.status(403).json({ message: "Access denied" });
   }
 
   try {
@@ -101,9 +132,7 @@ router.post("/zones", async (req, res) => {
 
 router.get("/zones/:id", async (req, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const [rows] = await query(
     `SELECT z.*, a.name AS account_name, a.cf_account_id
      FROM cloudflare_zones z
@@ -128,6 +157,30 @@ router.get("/zones", async (req, res) => {
     "FROM cloudflare_zones z LEFT JOIN cloudflare_accounts a ON a.id = z.account_id";
   const params: unknown[] = [];
   const where: string[] = [];
+  const access = await getZoneAccess((req as any).user.id, (req as any).user.role);
+  if (!access.allowAll && !access.cloudflareAll) {
+    const accessFilters: string[] = [];
+    const directClause = buildInClause("z.id", access.cloudflareZoneIds, params);
+    if (directClause) {
+      accessFilters.push(directClause);
+    }
+    if (access.accountIds.length) {
+      const accountClause = buildInClause("z.account_id", access.accountIds, params);
+      if (accountClause) {
+        accessFilters.push(accountClause);
+      }
+      const assignmentClause = buildInClause("account_id", access.accountIds, params);
+      if (assignmentClause) {
+        accessFilters.push(
+          `z.id IN (SELECT zone_id FROM dnsmanager_zone_assignments WHERE zone_type = 'cloudflare' AND ${assignmentClause} AND can_view = 1)`
+        );
+      }
+    }
+    if (!accessFilters.length) {
+      return res.json([]);
+    }
+    where.push(`(${accessFilters.join(" OR ")})`);
+  }
   if (accountId) {
     where.push("z.account_id = ?");
     params.push(accountId);
@@ -145,15 +198,19 @@ router.get("/zones", async (req, res) => {
 });
 
 router.get("/zones/:id/records", async (req, res) => {
+  const zoneId = Number(req.params.id);
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const [rows] = await query(
     `SELECT id, cf_record_id, record_type, name, content, ttl, proxied, priority, modified_on, comment, tags
      FROM cloudflare_records WHERE zone_id = ? ORDER BY record_type, name`,
-    [req.params.id],
+    [zoneId],
   );
   res.json(rows);
 });
 
 router.get("/zones/:id/load-balancers", async (req, res) => {
+  const zoneId = Number(req.params.id);
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const [rows] = await query(
     `SELECT lb.id, lb.cf_lb_id, lb.name, lb.proxied, lb.enabled, lb.fallback_pool,
             lb.default_pools, lb.steering_policy, COUNT(p.id) as pool_count
@@ -162,16 +219,14 @@ router.get("/zones/:id/load-balancers", async (req, res) => {
      WHERE lb.zone_id = ?
      GROUP BY lb.id
      ORDER BY lb.name`,
-    [req.params.id],
+    [zoneId],
   );
   res.json(rows);
 });
 
 router.post("/zones/:id/sync", async (req, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const mode = req.body?.mode || "pull-clean";
   if (!["pull-clean", "pull-keep", "pull-push"].includes(mode)) {
     return res.status(400).json({ message: "Invalid sync mode" });
@@ -187,9 +242,7 @@ router.post("/zones/:id/sync", async (req, res) => {
 // Purge cache for a zone
 router.post("/zones/:id/purge-cache", async (req: any, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
 
   const ipAddress = req.socket.remoteAddress || "unknown";
   const userAgent = req.headers["user-agent"] || "unknown";
@@ -239,9 +292,7 @@ router.post("/zones/:id/purge-cache", async (req: any, res) => {
 // Copy Cloudflare zone to MyDNS (SOA/RR)
 router.post("/zones/:id/copy-to-mydns", async (req: any, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
 
   const ipAddress = req.socket.remoteAddress || "unknown";
   const userAgent = req.headers["user-agent"] || "unknown";
@@ -451,9 +502,7 @@ function normalizeRecordPayload(
 
 router.post("/zones/:id/records", async (req: any, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const syncRemote = req.body?.syncRemote !== false;
   const parsed = recordSchema.safeParse(req.body?.record ?? req.body);
   if (!parsed.success) {
@@ -678,13 +727,15 @@ router.delete("/records/:recordId", async (req: any, res) => {
 });
 
 router.post("/zones/:id/favorite", async (req, res) => {
+  const zoneId = Number(req.params.id);
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const favorite = req.body?.favorite;
   if (typeof favorite !== "boolean") {
     return res.status(400).json({ message: "favorite boolean required" });
   }
   const result = await execute("UPDATE cloudflare_zones SET favorite = ?, updated_at = NOW() WHERE id = ?", [
     favorite ? 1 : 0,
-    req.params.id,
+    zoneId,
   ]);
   if (result.affectedRows === 0) {
     return res.status(404).json({ message: "Zone not found" });
@@ -694,9 +745,7 @@ router.post("/zones/:id/favorite", async (req, res) => {
 
 router.delete("/zones/:id", async (req: any, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const ipAddress = req.socket.remoteAddress || "unknown";
   const userAgent = req.headers["user-agent"] || "unknown";
 
@@ -737,9 +786,7 @@ router.delete("/zones/:id", async (req: any, res) => {
 // Load Balancer routes
 router.post("/zones/:id/load-balancers", async (req, res) => {
   const zoneId = Number(req.params.id);
-  if (!Number.isInteger(zoneId)) {
-    return res.status(400).json({ message: "Invalid zone id" });
-  }
+  if (!(await ensureZoneAccess(req, res, zoneId))) return;
   const syncRemote = req.body?.syncRemote !== false;
   const payload = req.body?.loadBalancer ?? req.body;
 

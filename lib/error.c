@@ -31,10 +31,11 @@ int	mypid = -1;
 /* Should ERR_VERBOSE cause output? */
 int	err_verbose = 0;
 
-#if DEBUG_ENABLED
 /* Should ERR_DEBUG cause output? */
 int	err_debug = 0;
-#endif
+
+/* Global debug toggle read from config (default off) */
+int	debug_enabled = 0;
 
 /* Should error functions output to a file? */
 FILE	*err_file = NULL;
@@ -148,7 +149,6 @@ _error_out(
 /*--- _error_out() ------------------------------------------------------------------------------*/
 
 
-#if DEBUG_ENABLED
 /**************************************************************************************************
 	DEBUG
 **************************************************************************************************/
@@ -203,9 +203,6 @@ DebugX(const char *debugId, int debugLvl, const char *fmt, ...) {
   RELEASE(msg);
 }
 /*--- DebugX() -----------------------------------------------------------------------------------*/
-#endif
-
-
 /**************************************************************************************************
 	VERBOSE
 **************************************************************************************************/
@@ -278,6 +275,15 @@ Warnx(const char *fmt, ...) {
   char *msg = NULL;
   va_list ap;
 
+  /* Skip DEBUG* messages when global debugging is disabled */
+#if DEBUG_ENABLED
+  extern int debug_enabled;
+  if (!debug_enabled) {
+    if (fmt && (strncmp(fmt, "DEBUG", 5) == 0 || strstr(fmt, "DEBUG ") != NULL))
+      return -1;
+  }
+#endif
+
   /* Construct output string */
   va_start(ap, fmt);
   VASPRINTF(&msg, fmt, ap);
@@ -345,8 +351,10 @@ int
 WarnSQL(
 #if USE_PGSQL
 	PGconn *pgsql,
-#else
+#elif USE_MYSQL
 	MYSQL *mysql,
+#else
+	void *unused,
 #endif
 	const char *fmt, ...) {
   char *msg = NULL, *out = NULL;
@@ -368,8 +376,10 @@ WarnSQL(
 
     ASPRINTF(&out, "%s: %s (errno=%d)", msg, errmsg, errno);
   }
-#else
+#elif USE_MYSQL
   ASPRINTF(&out, "%s: %s (errno=%d)", msg, mysql_error(mysql), errno);
+#else
+  ASPRINTF(&out, "%s: (errno=%d)", msg, errno);
 #endif
   RELEASE(msg);
 
@@ -389,8 +399,10 @@ void
 ErrSQL(
 #if USE_PGSQL
        PGconn *pgsql,
-#else
+#elif USE_MYSQL
        MYSQL *mysql,
+#else
+       void *unused,
 #endif
        const char *fmt, ...) {
   char *msg = NULL, *out = NULL;
@@ -412,8 +424,10 @@ ErrSQL(
 
     ASPRINTF(&out, "%s: %s (errno=%d)", msg, errmsg, errno);
   }
-#else
+#elif USE_MYSQL
   ASPRINTF(&out, "%s: %s (errno=%d)", msg, mysql_error(mysql), errno);
+#else
+  ASPRINTF(&out, "%s: (errno=%d)", msg, errno);
 #endif
   RELEASE(msg);
 

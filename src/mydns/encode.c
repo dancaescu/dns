@@ -42,7 +42,7 @@ name_remember(TASK *t, const char *name, unsigned int offset) {
   t->Offsets = REALLOCATE(t->Offsets, (t->numNames + 1) * sizeof(unsigned int), unsigned int[]);
 #else
   if (t->numNames >= MAX_STORED_NAMES - 1)
-    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+    return (-1);
   strncpy(t->Names[t->numNames], name, sizeof(t->Names[t->numNames]) - 1);
 #endif
 
@@ -111,7 +111,7 @@ name_encode(TASK *t, char *dest, const char *name, unsigned int dest_offset, int
 
   /* Label must end in the root zone (with a dot) */
   if (LASTCHAR(namebuf) != '.')
-    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_NAME_FORMAT);
+    return (-1);
 
   /* Examine name one label at a time */
   for (c = namebuf, d = dest; *c; c++)
@@ -119,7 +119,7 @@ name_encode(TASK *t, char *dest, const char *name, unsigned int dest_offset, int
       if (!c[1]) {
 	len++;
 	if (len > DNS_MAXNAMELEN)
-	  return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	  return (-1);
 	*d++ = 0;
 	return (len);
       }
@@ -130,7 +130,7 @@ name_encode(TASK *t, char *dest, const char *name, unsigned int dest_offset, int
 	/* Found marker for this name - output offset pointer and we're done */
 	len += SIZE16;
 	if (len > DNS_MAXNAMELEN)
-	  return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	  return (-1);
 	offset |= 0xC000;
 	DNS_PUT16(d, offset);
 	return (len);
@@ -143,10 +143,10 @@ name_encode(TASK *t, char *dest, const char *name, unsigned int dest_offset, int
 	    *cp = '\0';
 	  nlen = strlen(this_name);
 	  if (nlen > DNS_MAXLABELLEN)
-	    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_LABEL_TOO_LONG);
+	    return (-1);
 	  len += nlen + 1;
 	  if (len > DNS_MAXNAMELEN)
-	    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	    return (-1);
 	  *d++ = (unsigned char)nlen;
 	  memcpy(d, this_name, nlen);
 	  d += nlen;
@@ -169,8 +169,10 @@ name_encode2(TASK *t, char **dest, const char *name, unsigned int dest_offset, i
   namebuf = STRDUP(name);
 
   /* Label must end in the root zone (with a dot) */
-  if (LASTCHAR(namebuf) != '.')
-    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_NAME_FORMAT);
+  if (LASTCHAR(namebuf) != '.') {
+    RELEASE(namebuf);
+    return (-1);
+  }
 
   *dest = ALLOCATE(strlen(namebuf) + 1, char[]); /* If not compressing this should be equal
 						    If compressing then it should be bigger */
@@ -183,7 +185,7 @@ name_encode2(TASK *t, char **dest, const char *name, unsigned int dest_offset, i
 	len++;
 	if (len > DNS_MAXNAMELEN) {
 	  RELEASE(*dest);
-	  return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	  return (-1);
 	}
 	*d++ = 0;
 	return (len);
@@ -197,7 +199,7 @@ name_encode2(TASK *t, char **dest, const char *name, unsigned int dest_offset, i
 	len += SIZE16;
 	if (len > DNS_MAXNAMELEN) {
 	  RELEASE(*dest);
-	  return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	  return (-1);
 	}
 	offset |= 0xC000;
 	DNS_PUT16(d, offset);
@@ -212,13 +214,13 @@ name_encode2(TASK *t, char **dest, const char *name, unsigned int dest_offset, i
 	  if (nlen > DNS_MAXLABELLEN) {
 	    RELEASE(*dest);
 	    RELEASE(namebuf);
-	    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_LABEL_TOO_LONG);
+	    return (-1);
 	  }
 	  len += nlen + 1;
 	  if (len > DNS_MAXNAMELEN) {
 	    RELEASE(*dest);
 	    RELEASE(namebuf);
-	    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_RR_NAME_TOO_LONG);
+	    return (-1);
 	  }
 	  *d++ = (unsigned char)nlen;
 	  memcpy(d, this_name, nlen);

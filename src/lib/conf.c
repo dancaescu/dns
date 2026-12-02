@@ -76,8 +76,7 @@ int		wildcard_recursion = 0;			/* Search ancestor zones for wildcard matches - c
 
 const char	*mydns_dbengine = "MyISAM";
 
-#if DEBUG_ENABLED
-int		debug_enabled = 0;
+extern int		debug_enabled;
 
 int		debug_all = 0;
 
@@ -113,7 +112,8 @@ int		debug_tcp = 0;
 int		debug_udp = 0;
 int		debug_update = 0;
 int		debug_update_sql = 0;
-#endif
+
+int		debug_schedule = 0;
 
 #if HAVE_IPV6
 struct sockaddr_in6	recursive_sa6;			/* Recursive server (IPv6) */
@@ -142,6 +142,7 @@ static MYDNS_CONFIG defConfig[] = {
   {	"db-password",		V_("password"),				N_("SQL server password"),							NULL,		0,		NULL	},
   {	"database",		V_(PACKAGE_NAME),			N_("MyDNS database name"),							NULL,		0,		NULL	},
   {	"no-database",		V_("no"),				N_("Disable MySQL database (use memzone only for slave servers)"),		NULL,		0,		NULL	},
+  {	"authoritative-mode",	V_("forward"),			N_("Authoritative source: forward (proxy to master) or memzone (AXFR into shared memory)"),	NULL,		0,		NULL	},
 
   {	"-",			NULL,					N_("GENERAL OPTIONS"),								NULL,		0,		NULL	},
 
@@ -207,10 +208,10 @@ static MYDNS_CONFIG defConfig[] = {
   {	"soa-where",		V_(""),					N_("Extra WHERE clause for SOA queries"),					NULL,		0,		NULL	},
   {	"rr-where",		V_(""),					N_("Extra WHERE clause for RR queries"),					NULL,		0,		NULL	},
 
-#if DEBUG_ENABLED
   {	"debug-enabled",	V_("0"),				N_("Enable debug output from the config"),					NULL,		0,		NULL	},
 
   {	"debug-all",		V_("0"),				N_("Enable all debug output from the config"),					NULL,		0,		NULL	},
+  {	"debug-schedule",	V_("0"),				N_("Enable scheduler debug output"),						NULL,		0,		NULL	},
 
   {	"debug-alias",		V_("0"),				N_("Enable ALIAS code debugging"),						NULL,		0,		NULL	},
   {	"debug-array",		V_("0"),				N_("Enable ARRAY code debugging"),						NULL,		0,		NULL	},
@@ -244,7 +245,6 @@ static MYDNS_CONFIG defConfig[] = {
   {	"debug-udp",		V_("0"),				N_("Enable UDP code debugging"),						NULL,		0,		NULL	},
   {	"debug-update",		V_("0"),				N_("Enable UPDATE code debugging"),						NULL,		0,		NULL	},
   {	"debug-update-sql",	V_("0"),				N_("Enable UPDATE SQL code debugging"),						NULL,		0,		NULL	},
-#endif
 
   {	NULL,			NULL,				NULL,										NULL,		0,		NULL	}
 };
@@ -523,6 +523,7 @@ conf_set_recursive(void) {
       recursive_servers[i].consecutive_failures = 0;
       recursive_servers[i].last_success = time(NULL);
       recursive_servers[i].last_failure = 0;
+      recursive_servers[i].unhealthy_logged = 0;
       Warnx("DEBUG: IPv6 server %d added successfully", i);
 
 #if DEBUG_ENABLED && DEBUG_CONF
@@ -740,6 +741,10 @@ load_config(void) {
   audit_tsig_log = GETBOOL(conf_get(&Conf, "audit-tsig-log", NULL));
   if (audit_update_log || audit_tsig_log)
     Verbose(_("Audit logging enabled"));
+
+#if DEBUG_ENABLED
+  debug_schedule = GETBOOL(conf_get(&Conf, "debug-schedule", NULL));
+#endif
 
   mydns_soa_use_active = GETBOOL(conf_get(&Conf, "use-soa-active", NULL));
   mydns_rr_use_active = GETBOOL(conf_get(&Conf, "use-rr-active", NULL));

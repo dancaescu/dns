@@ -202,9 +202,22 @@ check_recursive_acl(TASK *t) {
   recursive_acl_entry_t *entry;
   char client_ip[INET6_ADDRSTRLEN];
 
-  /* If no ACL configured, allow all (default permissive behavior) */
+  /* If no ACL configured, DENY all (secure by default - CWE-284 mitigation) */
   if (!recursive_acl_list) {
-    return 1;
+    char client_ip[INET6_ADDRSTRLEN];
+    if (t->family == AF_INET) {
+      inet_ntop(AF_INET, &t->addr4.sin_addr, client_ip, sizeof(client_ip));
+    }
+#if HAVE_IPV6
+    else if (t->family == AF_INET6) {
+      inet_ntop(AF_INET6, &t->addr6.sin6_addr, client_ip, sizeof(client_ip));
+    }
+#endif
+    else {
+      strncpy(client_ip, "unknown", sizeof(client_ip));
+    }
+    Warnx(_("Recursive query DENIED for %s - No ACL configured (secure default)"), client_ip);
+    return 0;  /* DENY by default when no ACL is configured */
   }
 
   /* Check each ACL entry */
@@ -480,8 +493,14 @@ mark_recursive_server_failed(void) {
   recursive_servers[idx].consecutive_failures++;
   recursive_servers[idx].last_failure = time(NULL);
 
-  if (recursive_servers[idx].consecutive_failures >= RECURSIVE_MAX_FAILURES) {
+  /* Cap runaway counters and only log once per unhealthy transition */
+  if (recursive_servers[idx].consecutive_failures > 1000000)
+    recursive_servers[idx].consecutive_failures = 1000000;
+
+  if (recursive_servers[idx].is_healthy &&
+      recursive_servers[idx].consecutive_failures >= RECURSIVE_MAX_FAILURES) {
     recursive_servers[idx].is_healthy = 0;
+    recursive_servers[idx].unhealthy_logged = 1;
     Warnx(_("marking recursive server [%d]: %s as UNHEALTHY after %d consecutive failures"),
           idx, recursive_servers[idx].address, recursive_servers[idx].consecutive_failures);
   }
@@ -509,6 +528,7 @@ mark_recursive_server_success(void) {
 #endif
   }
   recursive_servers[idx].is_healthy = 1;
+  recursive_servers[idx].unhealthy_logged = 0;
 }
 
 typedef struct _recursive_fwd_read_t {
@@ -519,9 +539,25 @@ typedef struct _recursive_fwd_read_t {
 } recursive_fwd_read_t;
 
 static int
-get_serveraddr(struct sockaddr **rsa) {
+get_serveraddr(TASK *t, struct sockaddr **rsa) {
   socklen_t		rsalen = 0;
   int			server_idx;
+
+  /* Per-task override: zone-master forwarding */
+  if (t && t->zone_master_forward) {
+    int port = t->zone_master_port ? t->zone_master_port : 53;
+    recursive_fwd_server = t->zone_master_ip;
+    recursive_family = AF_INET; /* zone_master_ip is stored as string; assume IPv4 */
+    memset(&recursive_sa, 0, sizeof(recursive_sa));
+    recursive_sa.sin_family = AF_INET;
+    recursive_sa.sin_port = htons(port);
+    if (inet_pton(AF_INET, t->zone_master_ip, &recursive_sa.sin_addr) <= 0) {
+      Warnx(_("get_serveraddr: invalid zone master IP %s"), t->zone_master_ip);
+      return 0;
+    }
+    *rsa = (struct sockaddr*)&recursive_sa;
+    return sizeof(struct sockaddr_in);
+  }
 
   /* Use round-robin with health checking if multiple servers configured */
   if (recursive_servers && recursive_server_count > 0) {
@@ -1218,8 +1254,45 @@ __recursive_fwd_read(TASK *t, char *reply, int replylen) {
   uchar		*r = NULL;
   uint16_t	qdcount = 0, ancount = 0, nscount = 0, arcount = 0;
   DNS_HEADER	hdr;
+  char            qname_from_reply[DNS_MAXNAMELEN + 1];
+  uint16_t        rqtype = 0, rqclass = 0;
+  int             namelen;
 
   memset(&hdr, 0, sizeof(hdr));
+
+  /* Parse header counts */
+  if (replylen < DNS_HEADERSIZE) {
+    return -1;
+  }
+  r = (uchar*)reply + SIZE16; /* skip id */
+  memcpy(&hdr, r, SIZE16); r += SIZE16;
+  DNS_GET16(qdcount, r);
+  DNS_GET16(ancount, r);
+  DNS_GET16(nscount, r);
+  DNS_GET16(arcount, r);
+
+  /* Strictly require a single question that matches the original query */
+  if (qdcount != 1) {
+    Warnx(_("Recursive reply dropped: unexpected qdcount=%u for %s"), qdcount, t->qname);
+    return -1;
+  }
+  namelen = dns_decode_name(reply, replylen, r - (uchar*)reply, qname_from_reply, sizeof(qname_from_reply));
+  if (namelen < 0 || (size_t)namelen + DNS_HEADERSIZE > (size_t)replylen) {
+    Warnx(_("Recursive reply dropped: cannot decode question for %s"), t->qname);
+    return -1;
+  }
+  r += namelen;
+  if ((r + 2*SIZE16) > (uchar*)reply + replylen) {
+    Warnx(_("Recursive reply dropped: truncated question for %s"), t->qname);
+    return -1;
+  }
+  DNS_GET16(rqtype, r);
+  DNS_GET16(rqclass, r);
+  if (strcasecmp(qname_from_reply, t->qname) != 0 || rqtype != t->qtype || rqclass != DNS_CLASS_IN) {
+    Warnx(_("Recursive reply dropped: question mismatch (got %s type %u class %u, expected %s type %u class IN)"),
+          qname_from_reply, rqtype, rqclass, t->qname, t->qtype);
+    return -1;
+  }
 
   /* Validate DNS response for bailiwick (CWE-350 mitigation) */
   if (!validate_dns_response(t, reply, replylen)) {
@@ -1239,13 +1312,6 @@ __recursive_fwd_read(TASK *t, char *reply, int replylen) {
   /* Copy rest of message across */
   memcpy(r, reply + SIZE16, replylen - SIZE16);
   t->replylen = replylen;
-
-  /* Parse reply data into id, header, etc */
-  memcpy(&hdr, r, SIZE16); r += SIZE16;
-  DNS_GET16(qdcount, r);
-  DNS_GET16(ancount, r);
-  DNS_GET16(nscount, r);
-  DNS_GET16(arcount, r);
 
   /* Set record counts and rcode */
   t->hdr.rcode = hdr.rcode;
@@ -1327,6 +1393,10 @@ __recursive_fwd_read_udp(TASK *t, void *data) {
   recursive_fwd_read_t	*replypacket = NULL;
   taskexec_t		res = TASK_FAILED;
   int			fd = -1;
+  char                  qname_from_reply[DNS_MAXNAMELEN + 1];
+  uint16_t              rqtype = 0, rqclass = 0;
+  uint16_t              qdcount = 0;
+  int                   namelen;
 
   Warnx(_("DEBUG __recursive_fwd_read_udp: ENTRY for fd=%d, status=%d"), t->fd, t->status);
 
@@ -1376,6 +1446,9 @@ __recursive_fwd_read_udp(TASK *t, void *data) {
   replypacket->replyread += rv;
   replylen -= rv;
 
+  /* For UDP we only have a single datagram; cap the effective length to bytes actually read */
+  replypacket->replylength = replypacket->replyread;
+
   if(replypacket->replylength < DNS_HEADERSIZE) {
     RELEASE(reply);
     RELEASE(replypacket);
@@ -1384,12 +1457,44 @@ __recursive_fwd_read_udp(TASK *t, void *data) {
     return TASK_FAILED;
   }
 
-  /* Find the corresponding task on the PERIODIC queue for this operation */
+  /* Parse header/question to match by id AND question */
   src = (uchar*)reply;
   DNS_GET16(id, src);
+  DNS_GET16(qdcount, src); /* flags */
+  DNS_GET16(qdcount, src); /* qdcount */
+  if (qdcount != 1) {
+    Warnx(_("Recursive reply dropped (qdcount=%u)"), qdcount);
+    RELEASE(reply);
+    RELEASE(replypacket);
+    t->extension = NULL;
+    return TASK_FAILED;
+  }
+  /* decode question name */
+  namelen = dns_decode_name(reply, replypacket->replylength, src - (uchar*)reply, qname_from_reply, sizeof(qname_from_reply));
+  if (namelen < 0 || (size_t)namelen + DNS_HEADERSIZE > replypacket->replylength) {
+    Warnx(_("Recursive reply dropped: cannot decode question"));
+    RELEASE(reply);
+    RELEASE(replypacket);
+    t->extension = NULL;
+    return TASK_FAILED;
+  }
+  src += namelen;
+  DNS_GET16(rqtype, src);
+  DNS_GET16(rqclass, src);
 
-  for (i = HIGH_PRIORITY_TASK; i <= LOW_PRIORITY_TASK; i++) {
-    if ((realT = task_find_by_id(t, TaskArray[PERIODIC_TASK][i], id))) break;
+  /* Find the corresponding task on the PERIODIC queue matching id and question */
+  for (i = HIGH_PRIORITY_TASK; i <= LOW_PRIORITY_TASK && !realT; i++) {
+    TASK *cand = TaskArray[PERIODIC_TASK][i] ? TaskArray[PERIODIC_TASK][i]->head : NULL;
+    while (cand) {
+      if (cand->id == id &&
+          strcasecmp(cand->qname, qname_from_reply) == 0 &&
+          cand->qtype == rqtype &&
+          cand->qclass == rqclass) {
+        realT = cand;
+        break;
+      }
+      cand = cand->next;
+    }
   }
 
   t->extension = NULL;
@@ -1607,6 +1712,12 @@ __recursive_fwd_udp(TASK *t) {
   DebugX("recursive", 1, _("%s: recursive_fwd() protocol = UDP"), desctask(t));
 #endif
 
+  /* Always force a fresh master connection to avoid stuck master tasks/fds */
+  if (udp_recursive_master) {
+    sockclose(recursive_udp_fd);
+    udp_recursive_master = NULL;
+  }
+
   /* Create master task if it doesn't exist */
   if (!udp_recursive_master) {
     taskexec_t		rv = TASK_FAILED;
@@ -1618,13 +1729,21 @@ __recursive_fwd_udp(TASK *t) {
 
     if (rv != TASK_COMPLETED) return rv;
 
-    (void)get_serveraddr(&rsa);
+    (void)get_serveraddr(t, &rsa);
 
     Warnx(_("DEBUG: About to call IOtask_init() for master"));
     udp_recursive_master = IOtask_init(t->priority, NEED_RECURSIVE_FWD_CONNECT,
 				       recursive_udp_fd,
 				       SOCK_DGRAM, recursive_family, rsa);
     Warnx(_("DEBUG: IOtask_init() returned, master=%p"), (void*)udp_recursive_master);
+
+    /* Propagate zone-master override to master task */
+    if (t->zone_master_forward) {
+      udp_recursive_master->zone_master_forward = t->zone_master_forward;
+      strncpy(udp_recursive_master->zone_master_ip, t->zone_master_ip, sizeof(udp_recursive_master->zone_master_ip)-1);
+      udp_recursive_master->zone_master_ip[sizeof(udp_recursive_master->zone_master_ip)-1] = '\0';
+      udp_recursive_master->zone_master_port = t->zone_master_port;
+    }
 
     if (!udp_recursive_master) {
       Warnx(_("ERROR: IOtask_init() returned NULL!"));
@@ -1683,6 +1802,12 @@ __recursive_fwd_tcp(TASK *t) {
   DebugX("recursive", 1, _("%s: recursive_fwd() protocol = TCP"), desctask(t));
 #endif
 
+  /* For zone-master forwarding, force a fresh master connection so we target the correct host */
+  if (t->zone_master_forward && tcp_recursive_master) {
+    sockclose(recursive_tcp_fd);
+    tcp_recursive_master = NULL;
+  }
+
   t->status = NEED_RECURSIVE_FWD_WRITE;
 
   if (!tcp_recursive_master) {
@@ -1694,11 +1819,18 @@ __recursive_fwd_tcp(TASK *t) {
 
     if (rv != TASK_COMPLETED) return rv;
 
-    (void)get_serveraddr(&rsa);
+    (void)get_serveraddr(t, &rsa);
 
     tcp_recursive_master = IOtask_init(t->priority, NEED_RECURSIVE_FWD_CONNECT,
 				       recursive_tcp_fd,
 				       SOCK_STREAM, recursive_family, rsa);
+    /* Propagate zone-master override to master task */
+    if (t->zone_master_forward) {
+      tcp_recursive_master->zone_master_forward = t->zone_master_forward;
+      strncpy(tcp_recursive_master->zone_master_ip, t->zone_master_ip, sizeof(tcp_recursive_master->zone_master_ip)-1);
+      tcp_recursive_master->zone_master_ip[sizeof(tcp_recursive_master->zone_master_ip)-1] = '\0';
+      tcp_recursive_master->zone_master_port = t->zone_master_port;
+    }
     connectQ = ALLOCATE(sizeof(connectQ), QUEUE*);
     *connectQ = queue_init("recursive", "tcp");
     task_add_extension(tcp_recursive_master, connectQ, __recursive_fwd_read_free,
@@ -1730,6 +1862,130 @@ taskexec_t
 recursive_fwd(TASK *t) {
   static int acl_loaded = 0;
 
+  /* Fast path: synchronous one-shot UDP forward for zone-master queries to avoid queue stalls
+     Disabled (set to 0) to enforce safe per-query socket handling. */
+  if (0 && t->zone_master_forward) {
+    recursive_fwd_write_t *querypacket = NULL;
+    /* Use a fresh UDP socket per query to avoid cross-talk between concurrent forwards */
+    int zm_udp_sock = -1;
+    struct sockaddr_in sa;
+    ssize_t n;
+    char replybuf[DNS_MAXPACKETLEN_UDP];
+    int zone_host_count = 0;
+
+    zm_udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (zm_udp_sock < 0) {
+      return dnserror(t, DNS_RCODE_SERVFAIL, ERR_FWD_RECURSIVE);
+    }
+    /* Give the forward socket a generous buffer */
+    int rcvsz = 8 * 1024 * 1024;
+    setsockopt(zm_udp_sock, SOL_SOCKET, SO_RCVBUF, &rcvsz, sizeof(rcvsz));
+
+    /* Try a small number of masters quickly to avoid backing up the main UDP queue */
+    int max_attempts = zone_host_count ? zone_host_count : 2;
+    if (max_attempts > 2) max_attempts = 2;
+
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+      struct zone_master_host *host = NULL;
+      int port = 0;
+      char matched_zone[256] = {0};
+      const char *ip = find_zone_master(t->qname, &port, matched_zone, sizeof(matched_zone), &host, &zone_host_count);
+      if (!ip) {
+        return dnserror(t, DNS_RCODE_SERVFAIL, ERR_FWD_RECURSIVE);
+      }
+
+      strncpy(t->zone_master_ip, ip, sizeof(t->zone_master_ip)-1);
+      t->zone_master_port = port;
+      if (matched_zone[0]) {
+        strncpy(t->zone_master_zone, matched_zone, sizeof(t->zone_master_zone)-1);
+      }
+
+      /* Build the question with the internal task ID */
+      if (__recursive_fwd_setup_query(t, &querypacket) != TASK_COMPLETED || !querypacket || !querypacket->query) {
+        zone_master_mark_failure(matched_zone, ip, port);
+        continue;
+      }
+
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(t->zone_master_port ? t->zone_master_port : 53);
+      if (inet_pton(AF_INET, t->zone_master_ip, &sa.sin_addr) != 1) {
+        zone_master_mark_failure(matched_zone, ip, port);
+        continue;
+      }
+
+      /* Send constructed query */
+      n = sendto(zm_udp_sock, querypacket->query, querypacket->querylength, 0,
+                 (struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+      if (n != (ssize_t)querypacket->querylength) {
+        zone_master_mark_failure(matched_zone, ip, port);
+        continue;
+      }
+
+      /* Wait for reply with a very short poll to avoid backlog build-up */
+      struct pollfd pfd = {
+        .fd = zm_udp_sock,
+        .events = POLLIN,
+        .revents = 0
+      };
+      int prv = poll(&pfd, 1, 50); /* 50ms per master */
+      if (prv <= 0 || !(pfd.revents & POLLIN)) {
+        zone_master_mark_failure(matched_zone, ip, port);
+        continue;
+      }
+
+      n = recvfrom(zm_udp_sock, replybuf, sizeof(replybuf), 0, NULL, NULL);
+      if (n <= 0) {
+        zone_master_mark_failure(matched_zone, ip, port);
+        continue;
+      }
+
+      /* Ensure the question section matches the original query to avoid cross-talk */
+      if (t->qdlen > 0 && (size_t)n >= DNS_HEADERSIZE + t->qdlen) {
+        if (memcmp(replybuf + DNS_HEADERSIZE, t->qd, t->qdlen) != 0) {
+          Warnx(_("Zone-master reply question mismatch for %s (discarding mismatched reply)"), t->qname);
+          zone_master_mark_failure(matched_zone, ip, port);
+          continue;
+        }
+      }
+
+      Warnx(_("Zone-master fast path got %zd bytes from %s:%d for %s"), n,
+            t->zone_master_ip, ntohs(sa.sin_port), t->qname);
+
+      /* Adopt reply without bailiwick filtering for zone-master authoritative forward */
+      t->reply = ALLOCATE(n, char[]);
+      memcpy(t->reply, replybuf, n);
+      unsigned char *rp = (unsigned char *)t->reply;
+      DNS_PUT16(rp, t->id);
+      t->replylen = (size_t)n;
+      t->forwarded = 1;
+
+      /* Send immediately to the client to avoid later queue churn */
+      if (t->family == AF_INET) {
+        if (sendto(t->fd, t->reply, t->replylen, 0,
+                   (struct sockaddr *)&t->addr4, sizeof(t->addr4)) < 0) {
+          zone_master_mark_failure(matched_zone, ip, port);
+          continue;
+        }
+#if HAVE_IPV6
+      } else if (t->family == AF_INET6) {
+        if (sendto(t->fd, t->reply, t->replylen, 0,
+                   (struct sockaddr *)&t->addr6, sizeof(t->addr6)) < 0) {
+          zone_master_mark_failure(matched_zone, ip, port);
+          continue;
+        }
+#endif
+      }
+
+      zone_master_mark_success(matched_zone, ip, port);
+      sockclose(zm_udp_sock);
+      return TASK_FINISHED;
+    }
+
+    sockclose(zm_udp_sock);
+    return dnserror(t, DNS_RCODE_SERVFAIL, ERR_FWD_RECURSIVE);
+  }
+
   /* Load recursive ACL on first use (CWE-284 mitigation) */
   if (!acl_loaded) {
     const char *acl_val = conf_get(&Conf, "recursive-acl", NULL);
@@ -1737,19 +1993,25 @@ recursive_fwd(TASK *t) {
       load_recursive_acl(acl_val);
       Warnx(_("Recursive ACL loaded: %s"), acl_val);
     } else {
-      Warnx(_("No recursive ACL configured - allowing all clients (open resolver)"));
+      Warnx(_("WARNING: No recursive ACL configured - defaulting to DENY ALL (secure by default)"));
     }
     acl_loaded = 1;
   }
 
-  /* Check recursive ACL (CWE-284 mitigation: prevents open resolver abuse) */
-  if (!check_recursive_acl(t)) {
-    return dnserror(t, DNS_RCODE_REFUSED, ERR_NO_AUTHORITY);
-  }
+  /* Skip ACL check for zone-master forwarding (authoritative zones) */
+  if (t->zone_master_forward) {
+    Warnx(_("Zone-master forward detected - bypassing ACL and rate limiting for %s -> %s:%d"),
+          t->qname, t->zone_master_ip, t->zone_master_port);
+  } else {
+    /* Check recursive ACL (CWE-284 mitigation: prevents open resolver abuse) */
+    if (!check_recursive_acl(t)) {
+      return dnserror(t, DNS_RCODE_REFUSED, ERR_NO_AUTHORITY);
+    }
 
-  /* Check rate limit (DNS amplification attack mitigation) */
-  if (!check_rate_limit(t)) {
-    return dnserror(t, DNS_RCODE_REFUSED, ERR_RATE_LIMITED);
+    /* Check rate limit (DNS amplification attack mitigation) */
+    if (!check_rate_limit(t)) {
+      return dnserror(t, DNS_RCODE_REFUSED, ERR_RATE_LIMITED);
+    }
   }
 
   switch (t->protocol) {
@@ -1773,10 +2035,30 @@ static taskexec_t
 __recursive_fwd_connect_udp(TASK *t) {
   int			rv = 0;
   struct sockaddr	*rsa = NULL;
-  socklen_t		rsalen = get_serveraddr(&rsa);
+  socklen_t		rsalen = 0;
   int			fd = -1;
+  struct sockaddr_in	zone_master_sa;
 
   Warnx(_("DEBUG: __recursive_fwd_connect_udp() ENTRY for %s"), desctask(t));
+
+  /* Use zone-master target if specified, otherwise use global recursive servers */
+  if (t->zone_master_forward && t->zone_master_port > 0) {
+    struct in_addr zone_master_addr;
+    if (inet_pton(AF_INET, t->zone_master_ip, &zone_master_addr) == 1) {
+      memset(&zone_master_sa, 0, sizeof(zone_master_sa));
+      zone_master_sa.sin_family = AF_INET;
+      zone_master_sa.sin_port = htons(t->zone_master_port);
+      zone_master_sa.sin_addr = zone_master_addr;
+      rsa = (struct sockaddr*)&zone_master_sa;
+      rsalen = sizeof(zone_master_sa);
+      Warnx(_("Using zone-master target %s:%d for forwarding"), t->zone_master_ip, t->zone_master_port);
+    } else {
+      Warnx(_("ERROR: Failed to parse zone-master IP %s"), t->zone_master_ip);
+      return dnserror(t, DNS_RCODE_SERVFAIL, ERR_FWD_RECURSIVE);
+    }
+  } else {
+    rsalen = get_serveraddr(t, &rsa);
+  }
 
 #if DEBUG_ENABLED && DEBUG_RECURSIVE
   DebugX("recursive", 1, _("%s: recursive_fwd_connect() UDP"), desctask(t));
@@ -1820,7 +2102,7 @@ static taskexec_t
 __recursive_fwd_connect_tcp(TASK *t) {
   int			rv = 0;
   struct sockaddr	*rsa = NULL;
-  socklen_t		rsalen = get_serveraddr(&rsa);
+  socklen_t		rsalen = get_serveraddr(t, &rsa);
   int			fd = -1;
   QUEUE			**connectQ = NULL;
 #if DEBUG_ENABLED && DEBUG_RECURSIVE

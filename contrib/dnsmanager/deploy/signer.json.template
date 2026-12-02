@@ -1,0 +1,5 @@
+{
+  "python": "/usr/bin/python3",
+  "helper": "/var/www/nsadmin.multitel.net/server/native/dnssec_helper.py",
+  "bindBin": "/usr/bin"
+}

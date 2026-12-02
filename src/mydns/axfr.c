@@ -21,6 +21,7 @@
 #include "named.h"
 #include "../lib/tsig.h"
 #include "../lib/dnsupdate.h"
+#include <ldns/ldns.h>
 
 /* Make this nonzero to enable debugging for this source file */
 #define	DEBUG_AXFR	1
@@ -37,6 +38,56 @@ static size_t axfr_request_mac_len = 0;
 static unsigned char axfr_prev_mac[64];
 static size_t axfr_prev_mac_len = 0;
 static int axfr_packet_count = 0;
+
+static int
+axfr_modern_rr_valid(MYDNS_RR *rr) {
+  char *text = NULL;
+  ldns_rr *parsed = NULL;
+  ldns_status status;
+
+  ASPRINTF(&text, ". %u IN %s %s", rr->ttl, mydns_qtype_str(rr->type),
+           (char *)MYDNS_RR_DATA_VALUE(rr));
+  status = ldns_rr_new_frm_str(&parsed, text, rr->ttl, NULL, NULL);
+  RELEASE(text);
+  if (parsed)
+    ldns_rr_free(parsed);
+  if (status != LDNS_STATUS_OK)
+    return 0;
+
+  if (rr->type == DNS_QTYPE_SSHFP) {
+    unsigned int algorithm = 0, fingerprint_type = 0;
+    char fingerprint[257] = { 0 };
+    size_t expected = 0, i;
+
+    if (sscanf((char *)MYDNS_RR_DATA_VALUE(rr), "%u %u %256s",
+               &algorithm, &fingerprint_type, fingerprint) != 3)
+      return 0;
+    (void)algorithm;
+    expected = fingerprint_type == 1 ? 40 : fingerprint_type == 2 ? 64 : 0;
+    if (!expected || strlen(fingerprint) != expected)
+      return 0;
+    for (i = 0; fingerprint[i]; i++)
+      if (!isxdigit((unsigned char)fingerprint[i]))
+        return 0;
+  }
+
+  if (rr->type == DNS_QTYPE_NSEC3) {
+    const char *name = MYDNS_RR_NAME(rr);
+    size_t label_len = strcspn(name, ".");
+    size_t i;
+
+    /* SHA-1 NSEC3 owner hashes are exactly 32 base32hex characters. */
+    if (label_len != 32)
+      return 0;
+    for (i = 0; i < label_len; i++) {
+      int c = toupper((unsigned char)name[i]);
+      if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'V')))
+        return 0;
+    }
+  }
+
+  return 1;
+}
 
 
 /**************************************************************************************************
@@ -61,7 +112,8 @@ axfr_error(TASK *t, const char *fmt, ...) {
     RELEASE(msg);
   }
 
-  sockclose(t->fd);
+  if (t)
+    sockclose(t->fd);
 
   _exit(EXIT_FAILURE);
   /* NOTREACHED */
@@ -75,7 +127,9 @@ axfr_error(TASK *t, const char *fmt, ...) {
 **************************************************************************************************/
 static void
 axfr_timeout(int dummy) {
-  axfr_error(NULL, _("AXFR timed out"));
+  /* Only async-signal-safe operations are valid from a SIGALRM handler. */
+  (void)dummy;
+  _exit(EXIT_FAILURE);
 }
 /*--- axfr_timeout() ----------------------------------------------------------------------------*/
 
@@ -439,13 +493,21 @@ check_xfer(TASK *t, MYDNS_SOA *soa) {
   if ((row = sql_getrow(res, NULL))) {
     char *wild = NULL, *r = NULL;
 
-    for (r = row[0]; !ok && (wild = strsep(&r, ",")); )	{
+    /* If the column exists but the value is NULL/empty, allow by default */
+    if (!row[0] || !*row[0]) {
+      ok = 1;
+    }
+
+    for (r = row[0]; !ok && r && (wild = strsep(&r, ",")); ) {
       if (strchr(wild, '/')) {
 	if (t->family == AF_INET)
 	  ok = in_cidr(wild, t->addr4.sin_addr);
       }	else if (wildcard_match(wild, ip))
 	ok = 1;
     }
+  } else {
+    /* No per-zone xfer rule found (e.g., Cloudflare-mirrored zones) - allow */
+    ok = 1;
   }
   sql_free(res);
 
@@ -634,16 +696,22 @@ load_tsig_key_for_zone(TASK *t, const char *key_name) {
   SQL_RES *res = NULL;
   SQL_ROW row = NULL;
   char *query = NULL;
+  char *escaped_key_name = NULL;
   size_t querylen = 0;
   tsig_key_t *key = NULL;
 
   if (!key_name || !strlen(key_name))
     return NULL;
 
+  escaped_key_name = sql_escstr(sql, (char *)key_name);
+  if (!escaped_key_name)
+    return NULL;
+
   /* Query tsig_keys table */
   querylen = sql_build_query(&query,
     "SELECT name, algorithm, secret FROM tsig_keys WHERE name='%s' AND enabled=TRUE",
-    key_name);
+    escaped_key_name);
+  RELEASE(escaped_key_name);
 
 #if DEBUG_ENABLED && DEBUG_AXFR
   DebugX("axfr", 1, _("%s: TSIG KEY LOOKUP: %s"), desctask(t), query);
@@ -761,6 +829,85 @@ axfr_zone(TASK *t, MYDNS_SOA *soa) {
 
     if (mydns_rr_load_active(sql, &ThisRR, soa->id, DNS_QTYPE_ANY, NULL, soa->origin) == 0) {
       for (rr = ThisRR; rr; rr = rr->next) {
+        /* Skip RR types we don't want to stream during AXFR (keeps tinydns-friendly set) */
+        switch (rr->type) {
+          case DNS_QTYPE_A:
+          case DNS_QTYPE_AAAA:
+          case DNS_QTYPE_CNAME:
+          case DNS_QTYPE_MX:
+          case DNS_QTYPE_NS:
+          case DNS_QTYPE_PTR:
+          case DNS_QTYPE_SOA:
+          case DNS_QTYPE_SRV:
+          case DNS_QTYPE_TXT:
+          case DNS_QTYPE_NAPTR:
+          case DNS_QTYPE_CERT:
+          case DNS_QTYPE_DNAME:
+          case DNS_QTYPE_DS:
+          case DNS_QTYPE_SSHFP:
+          case DNS_QTYPE_RRSIG:
+          case DNS_QTYPE_NSEC:
+          case DNS_QTYPE_DNSKEY:
+          case DNS_QTYPE_NSEC3:
+          case DNS_QTYPE_NSEC3PARAM:
+          case DNS_QTYPE_TLSA:
+          case DNS_QTYPE_SMIMEA:
+          case DNS_QTYPE_OPENPGPKEY:
+          case DNS_QTYPE_SVCB:
+          case DNS_QTYPE_HTTPS:
+          case DNS_QTYPE_URI:
+          case DNS_QTYPE_CAA:
+            break;
+          default:
+            Warnx("%s: AXFR skipping unsupported RR type %s id=%u name=%s",
+                  desctask(t), mydns_qtype_str(rr->type), rr->id, MYDNS_RR_NAME(rr));
+            continue;
+        }
+
+        switch (rr->type) {
+          case DNS_QTYPE_CERT:
+          case DNS_QTYPE_DNAME:
+          case DNS_QTYPE_DS:
+          case DNS_QTYPE_SSHFP:
+          case DNS_QTYPE_RRSIG:
+          case DNS_QTYPE_NSEC:
+          case DNS_QTYPE_DNSKEY:
+          case DNS_QTYPE_NSEC3:
+          case DNS_QTYPE_NSEC3PARAM:
+          case DNS_QTYPE_TLSA:
+          case DNS_QTYPE_SMIMEA:
+          case DNS_QTYPE_OPENPGPKEY:
+          case DNS_QTYPE_SVCB:
+          case DNS_QTYPE_HTTPS:
+          case DNS_QTYPE_URI:
+          case DNS_QTYPE_CAA:
+            if (!axfr_modern_rr_valid(rr)) {
+              Warnx("%s: AXFR skipping invalid RR type %s id=%u name=%s",
+                    desctask(t), mydns_qtype_str(rr->type), rr->id, MYDNS_RR_NAME(rr));
+              continue;
+            }
+            break;
+          default:
+            break;
+        }
+
+        /* Drop clearly invalid address records so AXFR can proceed */
+        if (rr->type == DNS_QTYPE_A) {
+          struct in_addr addr;
+          if (inet_pton(AF_INET, MYDNS_RR_DATA_VALUE(rr), &addr) <= 0) {
+            Warnx("%s: AXFR skipping invalid A rr %u data=\"%s\"",
+                  desctask(t), rr->id, (char *)MYDNS_RR_DATA_VALUE(rr));
+            continue;
+          }
+        } else if (rr->type == DNS_QTYPE_AAAA) {
+          struct in6_addr addr6;
+          if (inet_pton(AF_INET6, MYDNS_RR_DATA_VALUE(rr), &addr6) <= 0) {
+            Warnx("%s: AXFR skipping invalid AAAA rr %u data=\"%s\"",
+                  desctask(t), rr->id, (char *)MYDNS_RR_DATA_VALUE(rr));
+            continue;
+          }
+        }
+
 	/* If 'name' doesn't end with a dot, append the origin */
 	if (!*MYDNS_RR_NAME(rr) || LASTCHAR(MYDNS_RR_NAME(rr)) != '.') {
 	  mydns_rr_name_append_origin(rr, soa->origin);
@@ -831,8 +978,13 @@ axfr(TASK *t) {
   /* Do generic startup stuff; this is a child process */
   signal(SIGALRM, axfr_timeout);
   alarm(AXFR_TIME_LIMIT);
-  sql_close(sql);
+  /* The inherited socket is shared with the serving parent.  A client-library close here would
+     send a protocol shutdown on the parent's live session. */
+  geoip_detach_after_fork(GeoIP);
+  sql_detach_after_fork(&sql);
   db_connect();
+  if (GeoIP)
+    GeoIP->db = sql;
 
 #if DEBUG_ENABLED && DEBUG_AXFR
   gettimeofday(&start, NULL);

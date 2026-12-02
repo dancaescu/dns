@@ -261,7 +261,7 @@ dnssec_config_t *dnssec_config_load(SQL *db, uint32_t zone_id) {
              "auto_sign, auto_nsec, nsec3_iterations, nsec3_salt_length, nsec3_salt "
              "FROM dnssec_config WHERE zone_id = %u", zone_id);
 
-    if (!(res = sql_query(db, query, NULL))) {
+    if (!(res = sql_query(db, query, 0))) {
         return NULL;
     }
 
@@ -330,7 +330,7 @@ dnssec_key_t *dnssec_key_load(SQL *db, uint32_t zone_id, uint16_t key_tag) {
              "FROM dnssec_keys WHERE zone_id = %u AND key_tag = %u AND status = 'active'",
              zone_id, key_tag);
 
-    if (!(res = sql_query(db, query, NULL))) {
+    if (!(res = sql_query(db, query, 0))) {
         return NULL;
     }
 
@@ -384,7 +384,7 @@ dnssec_key_t *dnssec_key_load_active_zsk(SQL *db, uint32_t zone_id) {
              "ORDER BY created_at DESC LIMIT 1",
              zone_id);
 
-    if (!(res = sql_query(db, query, NULL))) {
+    if (!(res = sql_query(db, query, 0))) {
         return NULL;
     }
 
@@ -414,7 +414,7 @@ dnssec_key_t *dnssec_key_load_active_ksk(SQL *db, uint32_t zone_id) {
              "ORDER BY created_at DESC LIMIT 1",
              zone_id);
 
-    if (!(res = sql_query(db, query, NULL))) {
+    if (!(res = sql_query(db, query, 0))) {
         return NULL;
     }
 
@@ -510,7 +510,7 @@ int dnssec_key_generate(SQL *db, uint32_t zone_id, dnssec_algorithm_t algorithm,
              is_ksk ? "KSK" : "ZSK");
 
     /* Execute query */
-    SQL_RES *res = sql_query(db, query, NULL);
+    SQL_RES *res = sql_query(db, query, 0);
     if (!res) goto cleanup;
     sql_free(res);
 
@@ -717,7 +717,7 @@ int dnssec_db_queue_signing(SQL *db, uint32_t zone_id, const char *rrset_name,
              rrset_type ? "'" : "NULL", rrset_type, rrset_type ? "'" : "",
              reason, priority, priority);
 
-    res = sql_query(db, query, NULL);
+    res = sql_query(db, query, 0);
     if (!res) return -1;
 
     sql_free(res);
@@ -743,7 +743,7 @@ int dnssec_db_log_operation(SQL *db, uint32_t zone_id, const char *operation,
              "VALUES (%u, '%s', %d, '%s')",
              zone_id, operation, success, escaped_details);
 
-    res = sql_query(db, query, NULL);
+    res = sql_query(db, query, 0);
     if (!res) return -1;
 
     sql_free(res);

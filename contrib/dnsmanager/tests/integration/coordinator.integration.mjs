@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {Coordinator} from '../../server/dist/dnssec/coordinator.js';
+const cfg=JSON.parse(process.env.NSADMIN_FIXTURE);
+const checks=[];
+const check=(name,condition=true)=>{assert.ok(condition,name);checks.push(name);};
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const candidates=Array.from({length:8},(_,i)=>new Coordinator({...cfg,nodeId:'server-'+i}));
+const acquired=await Promise.all(candidates.map(c=>c.acquire()));
+check('Eight candidates obtain exactly one owner',acquired.filter(Boolean).length===1);
+const index=acquired.findIndex(Boolean),owner=candidates[index],lease=acquired[index];
+await owner.renew(lease);check('Authenticated streaming lease renewal works across three endpoints');
+const result=id=>({version:1,jobId:id,zoneId:1,status:'failed',error:'synthetic',completedAt:new Date().toISOString()});
+check('Current owner commits result',await owner.publish(lease,result(1)));
+check('Duplicate result is immutable',!await owner.publish(lease,result(1)));
+const reader=new Coordinator({...cfg,authFile:cfg.publisherAuth});
+check('Read-only publisher reads committed journal',(await reader.results()).length===1);
+await assert.rejects(reader.acquire());check('Read-only publisher cannot acquire or write');
+await assert.rejects(owner.request('kv/put',{key:Buffer.from('/outside').toString('base64'),value:'eA=='}));check('Worker cannot write outside namespace');
+await owner.release(lease);
+const old=await candidates[0].acquire();assert.ok(old);
+let next=null;
+for(let i=0;i<30;i++){await delay(300);next=await candidates[1].acquire();if(next)break;}
+check('Worker failure automatically expires ownership',Boolean(next));
+check('Paused old worker is fenced after automatic takeover',!await candidates[0].publish(old,result(2)));
+check('Successor commits that job once',await candidates[1].publish(next,result(2)));
+await candidates[0].release(old);
+check('Late old release preserves successor',await candidates[1].publish(next,result(3)));
+await candidates[1].release(next);
+const active=await owner.acquire();assert.ok(active);
+const large={...result(4),transportFixture:randomBytes(500000).toString('base64')};
+check('Large signed results are chunked and committed',await owner.publish(active,large));
+check('Reader reconstructs and validates chunked result',(await reader.results()).find(x=>x.result.jobId===4).result.transportFixture===large.transportFixture);
+await owner.release(active);
+const batch=await owner.acquire();assert.ok(batch);
+for(let n=5;n<=105;n++){if(n%15===0)await owner.renew(batch);assert.ok(await owner.publish(batch,result(n)));}
+check('Journal pagination reads beyond one hundred results',(await reader.results()).length===105);
+await owner.release(batch);
+execFileSync('docker',['stop','--time','1',cfg.names[2]],{stdio:'pipe'});
+const remaining=new Coordinator({...cfg});
+let quorum;for(let i=0;i<5;i++){try{quorum=await remaining.acquire();if(quorum)break;}catch{}}assert.ok(quorum);
+await remaining.renew(quorum);check('Lease renews with a failed endpoint still configured');
+let accepted=false;for(let i=0;i<4;i++){try{accepted=await remaining.publish(quorum,result(106));}catch{accepted=await remaining.hasResult(106);}if(accepted)break;}check('One coordinator host down still accepts results',accepted);
+execFileSync('docker',['stop','--time','1',cfg.names[1]],{stdio:'pipe'});
+let blocked=false;try{await remaining.publish(quorum,result(107));}catch{blocked=true;}
+check('No quorum cannot confirm a publication',blocked);
+execFileSync('docker',['start',cfg.names[1],cfg.names[2]],{stdio:'pipe'});
+for(let i=0;i<30;i++){try{await reader.results();break;}catch{await delay(300);}}
+check('Recovery preserves immutable committed results',(await reader.results()).some(x=>x.result.jobId===106));
+console.log(JSON.stringify({passed:checks.length,checks},null,2));

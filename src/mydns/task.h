@@ -199,6 +199,8 @@ typedef struct _named_task {
   DNS_HEADER		hdr;			/* Header */
   dns_class_t		qclass;			/* Query class */
   dns_qtype_t		qtype;			/* Query type */
+  int edns_present, dnssec_do;
+  uint16_t edns_udp_size;
   char			qname[DNS_MAXNAMELEN];	/* Query name object */
   task_error_t		reason;			/* Further explanation of the error */
 
@@ -242,6 +244,12 @@ typedef struct _named_task {
   int			name_ok;		/* Does _some_ record match the name? */
 
   int			forwarded;		/* Forwarded to a recursive server? */
+
+  /* Zone-master forwarding (authoritative forwarding without ACL) */
+  int			zone_master_forward;	/* Is this a zone-master forward? (bypasses ACL) */
+  char			zone_master_zone[256];	/* Zone name matched for authoritative forwarding */
+  char			zone_master_ip[64];	/* Zone master IP for authoritative forwarding */
+  int			zone_master_port;	/* Zone master port (0 = use global recursive servers) */
 
   int			update_done;		/* Did we do any dynamic updates? */
   int			info_already_out;	/* Has the info already been output? */

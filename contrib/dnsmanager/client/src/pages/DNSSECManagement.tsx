@@ -5,7 +5,7 @@ import { Button } from "../components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Badge } from "../components/ui/badge";
 import { apiRequest } from "../lib/api";
-import { toast } from "../components/ui/toast";
+import { toast, ToastContainer } from "../components/ui/toast";
 import {
   Shield,
   Key,
@@ -88,7 +88,15 @@ const ALGORITHM_NAMES: Record<number, string> = {
   16: "ED448",
 };
 
-export function DNSSECManagement({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+export function DNSSECManagement({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   const [zones, setZones] = useState<DNSSECZone[]>([]);
   const [selectedZone, setSelectedZone] = useState<DNSSECZone | null>(null);
   const [keys, setKeys] = useState<DNSSECKey[]>([]);
@@ -96,6 +104,8 @@ export function DNSSECManagement({ onLogout, user }: { onLogout: () => void; use
   const [logs, setLogs] = useState<DNSSECLog[]>([]);
   const [loading, setLoading] = useState(false);
   const [enableDialogOpen, setEnableDialogOpen] = useState(false);
+  const [disableDialogOpen, setDisableDialogOpen] = useState(false);
+  const [zoneToDisable, setZoneToDisable] = useState<DNSSECZone | null>(null);
   const [selectedAlgorithm, setSelectedAlgorithm] = useState("13");
   const [selectedNsecMode, setSelectedNsecMode] = useState("NSEC3");
   const [autoSign, setAutoSign] = useState(true);
@@ -173,17 +183,22 @@ export function DNSSECManagement({ onLogout, user }: { onLogout: () => void; use
     }
   };
 
-  const disableDNSSEC = async (zone: DNSSECZone) => {
-    if (!confirm(`Are you sure you want to disable DNSSEC for ${zone.origin}?\n\nThis will deactivate all keys and signatures.`)) {
-      return;
-    }
+  const openDisableDialog = (zone: DNSSECZone) => {
+    setZoneToDisable(zone);
+    setDisableDialogOpen(true);
+  };
+
+  const confirmDisableDNSSEC = async () => {
+    if (!zoneToDisable) return;
 
     setLoading(true);
     try {
-      await apiRequest(`/dnssec/zones/${zone.id}/disable`, { method: "POST" });
-      toast.success(`DNSSEC disabled for ${zone.origin}`);
+      await apiRequest(`/dnssec/zones/${zoneToDisable.id}/disable`, { method: "POST" });
+      toast.success(`DNSSEC disabled for ${zoneToDisable.origin}`);
+      setDisableDialogOpen(false);
+      setZoneToDisable(null);
       loadZones();
-      if (selectedZone?.id === zone.id) {
+      if (selectedZone?.id === zoneToDisable.id) {
         setSelectedZone(null);
       }
     } catch (error: any) {
@@ -282,7 +297,37 @@ export function DNSSECManagement({ onLogout, user }: { onLogout: () => void; use
   };
 
   return (
-    <Layout user={user} onLogout={onLogout}>
+    <Layout user={user} onLogout={onLogout} onImpersonate={onImpersonate}>
+      <ToastContainer />
+      <Dialog
+        open={disableDialogOpen}
+        onOpenChange={(open) => {
+          setDisableDialogOpen(open);
+          if (!open) setZoneToDisable(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Disable DNSSEC?</DialogTitle>
+            <DialogDescription>
+              This will deactivate all keys and signatures for the selected zone.
+            </DialogDescription>
+          </DialogHeader>
+          {zoneToDisable && (
+            <div className="rounded-md border bg-gray-50 px-3 py-2 text-sm">
+              Zone: <span className="font-medium">{zoneToDisable.origin}</span>
+            </div>
+          )}
+          <DialogFooter className="mt-6">
+            <Button variant="outline" onClick={() => setDisableDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={confirmDisableDNSSEC} disabled={loading}>
+              Disable DNSSEC
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <div className="space-y-6">
         {/* Header */}
         <div className="flex items-center justify-between">
@@ -427,7 +472,7 @@ export function DNSSECManagement({ onLogout, user }: { onLogout: () => void; use
                               <Button
                                 size="sm"
                                 variant="outline"
-                                onClick={(e) => { e.stopPropagation(); disableDNSSEC(zone); }}
+                                onClick={(e) => { e.stopPropagation(); openDisableDialog(zone); }}
                                 disabled={loading}
                               >
                                 Disable

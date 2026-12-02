@@ -423,7 +423,15 @@ function validateRecordContent(type: string, value: string, certData?: any): { v
   }
 }
 
-export function CloudflareZonePage({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+export function CloudflareZonePage({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   const params = useParams<{ zoneId: string }>();
   const numericZoneId = Number(params.zoneId);
   const navigate = useNavigate();
@@ -1229,6 +1237,7 @@ export function CloudflareZonePage({ onLogout, user }: { onLogout: () => void; u
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       breadcrumbs={[
         { label: "Dashboard", path: "/" },
         { label: zone?.name || "Loading..." }

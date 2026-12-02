@@ -110,7 +110,7 @@ router.post("/credentials", async (req, res) => {
     // Encrypt the API key before storing
     const encryptedApiKey = encryptApiKey(parsed.data.cf_api_key);
 
-    const [result] = await execute(
+    const result = await execute(
       `INSERT INTO dnsmanager_cloudflare_credentials (
         user_id, account_id, cf_email, cf_api_key, cf_account_id,
         cf_domain, cf_api_url, enabled, auto_sync, sync_frequency,

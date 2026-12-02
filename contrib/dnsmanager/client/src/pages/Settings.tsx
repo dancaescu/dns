@@ -23,7 +23,15 @@ interface Setting {
   updated_at: string;
 }
 
-export function Settings({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+export function Settings({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   const navigate = useNavigate();
   const [settings, setSettings] = useState<Setting[]>([]);
   const [multitelApiUser, setMultitelApiUser] = useState("");
@@ -139,6 +147,7 @@ export function Settings({ onLogout, user }: { onLogout: () => void; user: User 
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       breadcrumbs={[{ label: "System Settings" }]}
     >
       <div className="mx-auto max-w-7xl space-y-6">

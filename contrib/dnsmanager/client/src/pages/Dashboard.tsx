@@ -63,8 +63,16 @@ interface CloudflareAccount {
 
 // Helper function to ensure a string ends with a dot
 function ensureTrailingDot(value: string): string {
-  if (!value) return value;
-  return value.endsWith('.') ? value : `${value}.`;
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return trimmed.endsWith('.') ? trimmed : `${trimmed}.`;
+}
+
+function normalizeMbox(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const converted = trimmed.includes("@") ? trimmed.replace(/@/g, ".") : trimmed;
+  return ensureTrailingDot(converted);
 }
 
 // Helper function to generate a valid SOA serial number based on current date
@@ -112,21 +120,11 @@ function validateDnsName(value: string, fieldName: string): { valid: boolean; er
   return { valid: true };
 }
 
-// Validate Mbox field (should be in DNS format, not email format)
+// Validate Mbox field (DNS format)
 function validateMbox(value: string): { valid: boolean; error?: string } {
   if (!value) {
     return { valid: false, error: 'Mbox is required' };
   }
-
-  // Check for @ symbol (common mistake - email format)
-  if (value.includes('@')) {
-    return {
-      valid: false,
-      error: 'Mbox should be in DNS format (e.g., admin.example.com.) not email format (admin@example.com). Replace @ with a dot.'
-    };
-  }
-
-  // Use the same validation as DNS names
   return validateDnsName(value, 'Mbox');
 }
 
@@ -234,7 +232,15 @@ function validateRrContent(type: string, value: string): { valid: boolean; error
   }
 }
 
-export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any }) {
+export function Dashboard({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: any;
+  onImpersonate?: (token: string, user: any) => void;
+}) {
   const navigate = useNavigate();
   const [soaRecords, setSoaRecords] = useState<SoaRecord[]>([]);
   const [selectedSoa, setSelectedSoa] = useState<SoaRecord | null>(null);
@@ -532,18 +538,18 @@ export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any 
     if (!editingSoaId) return;
 
     // Trim string fields
-    const trimmedNs = (editSoaData.ns || "").trim();
-    const trimmedMbox = (editSoaData.mbox || "").trim();
+    const normalizedNs = ensureTrailingDot(editSoaData.ns || "");
+    const normalizedMbox = normalizeMbox(editSoaData.mbox || "");
 
     // Validate NS field
-    const nsValidation = validateDnsName(trimmedNs, "NS");
+    const nsValidation = validateDnsName(normalizedNs, "NS");
     if (!nsValidation.valid) {
       toast.error(nsValidation.error || "Invalid NS field");
       return;
     }
 
     // Validate Mbox field
-    const mboxValidation = validateMbox(trimmedMbox);
+    const mboxValidation = validateMbox(normalizedMbox);
     if (!mboxValidation.valid) {
       toast.error(mboxValidation.error || "Invalid Mbox field");
       return;
@@ -553,8 +559,8 @@ export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any 
       await apiRequest(`/soa/${editingSoaId}`, {
         method: "PUT",
         body: JSON.stringify({
-          ns: ensureTrailingDot(trimmedNs),
-          mbox: ensureTrailingDot(trimmedMbox),
+          ns: normalizedNs,
+          mbox: normalizedMbox,
           serial: Number(editSoaData.serial),
           refresh: Number(editSoaData.refresh),
           retry: Number(editSoaData.retry),
@@ -597,21 +603,25 @@ export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any 
     };
 
     // Validate Origin field
-    const originValidation = validateDnsName(payload.origin, "Origin");
+    const normalizedOrigin = ensureTrailingDot(payload.origin);
+    const normalizedNs = ensureTrailingDot(payload.ns);
+    const normalizedMbox = normalizeMbox(payload.mbox);
+
+    const originValidation = validateDnsName(normalizedOrigin, "Origin");
     if (!originValidation.valid) {
       toast.error(originValidation.error || "Invalid Origin field");
       return;
     }
 
     // Validate NS field
-    const nsValidation = validateDnsName(payload.ns, "NS");
+    const nsValidation = validateDnsName(normalizedNs, "NS");
     if (!nsValidation.valid) {
       toast.error(nsValidation.error || "Invalid NS field");
       return;
     }
 
     // Validate Mbox field
-    const mboxValidation = validateMbox(payload.mbox);
+    const mboxValidation = validateMbox(normalizedMbox);
     if (!mboxValidation.valid) {
       toast.error(mboxValidation.error || "Invalid Mbox field");
       return;
@@ -622,9 +632,9 @@ export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any 
       await apiRequest("/soa", {
         method: "POST",
         body: JSON.stringify({
-          origin: ensureTrailingDot(payload.origin),
-          ns: ensureTrailingDot(payload.ns),
-          mbox: ensureTrailingDot(payload.mbox),
+          origin: normalizedOrigin,
+          ns: normalizedNs,
+          mbox: normalizedMbox,
           serial: Number(payload.serial || generateSerialNumber()),
           refresh: Number(payload.refresh || 28800),
           retry: Number(payload.retry || 7200),
@@ -1022,6 +1032,7 @@ export function Dashboard({ onLogout, user }: { onLogout: () => void; user: any 
       onLogout={onLogout}
       onSupportClick={openSupportTicketModal}
       breadcrumbs={[{ label: "Dashboard" }]}
+      onImpersonate={onImpersonate}
     >
       <div className="mx-auto max-w-7xl space-y-6">
         <Tabs defaultValue="soa">

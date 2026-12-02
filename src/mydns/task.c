@@ -19,6 +19,10 @@
 **************************************************************************************************/
 
 #include "named.h"
+#include "dnssec-query.h"
+#ifdef ENABLE_BLOCKLIST
+#include "blocklist.h"
+#endif
 
 /* Make this nonzero to enable debugging for this source file */
 #define	DEBUG_TASK	1
@@ -343,6 +347,8 @@ task_new(TASK *t, unsigned char *data, size_t len) {
   DNS_GET16(t->qclass, src);
 
   t->qdlen = src - qdtop;
+  if (dnssec_parse_query(t,data,len)<0)
+    return formerr(t,DNS_RCODE_FORMERR,ERR_MALFORMED_REQUEST,_("malformed EDNS record"));
 
   /* Request must have at least one question */
   if (!t->qdcount) {
@@ -515,7 +521,7 @@ _task_init(
 
     /* Check if this random ID is already in use */
     taskvec_index = id >> 5;
-    taskvec_mask = taskvec_masks[id & 0x1ff];
+    taskvec_mask = taskvec_masks[id & 0x1f];
     if (!taskvec[taskvec_index]
 	|| (taskvec[taskvec_index] & taskvec_mask) == 0) {
       /* Found unused random ID */
@@ -526,6 +532,7 @@ _task_init(
     if (++wrap_round > MAXTASKS * 2) {
       /* Extremely unlikely: couldn't find free ID after many attempts */
       Notice(_("Unable to find free transaction ID after %d attempts"), MAXTASKS * 2);
+      active_tasks -= 1;
       return NULL;
     }
   }
@@ -670,7 +677,7 @@ _task_free(TASK *t, const char *file, int line) {
   RELEASE(t->rdata);
   RELEASE(t->reply);
 
-  taskvec[t->internal_id >> 5] &= ~taskvec_masks[t->internal_id & 0x1ff];
+  taskvec[t->internal_id >> 5] &= ~taskvec_masks[t->internal_id & 0x1f];
 
   RELEASE(t);
 
@@ -942,6 +949,91 @@ task_process_query(TASK *t, int rfd, int wfd, int efd) {
       **  NEED_ANSWER: Need to resolve query
       */
       Warnx(_("DEBUG: NEED_ANSWER case for %s qtype=%d"), t->qname, t->qtype);
+
+      /* Check blocklist FIRST (Umbrella-style filtering) */
+      #ifdef ENABLE_BLOCKLIST
+      blocklist_result_t block_result = blocklist_check(t->qname, clientaddr(t));
+      if (block_result.blocked) {
+        Warnx(_("BLOCKED: %s (category %d) from %s - returning block page %s"),
+              t->qname, block_result.category, clientaddr(t), block_result.block_ip);
+
+        /* Build blocked response pointing to block page */
+        t->hdr.rcode = DNS_RCODE_NOERROR;
+        t->hdr.qr = 1;
+        t->hdr.aa = 1;  /* Authoritative for block */
+        t->hdr.ra = 1;
+
+        /* Initialize reply if needed */
+        if (!t->reply) reply_init(t);
+
+        /* Create fake A record pointing to block page */
+        if (t->qtype == DNS_QTYPE_A) {
+          struct in_addr addr;
+          inet_pton(AF_INET, block_result.block_ip, &addr);
+
+          /* Build simple reply with block IP */
+          char *dest = t->reply + DNS_HEADERSIZE + t->qdlen;
+          DNS_PUT16(dest, 0xc00c);        /* Name pointer to question */
+          DNS_PUT16(dest, DNS_QTYPE_A);   /* Type A */
+          DNS_PUT16(dest, DNS_CLASS_IN);  /* Class IN */
+          DNS_PUT32(dest, 300);           /* TTL 5 minutes */
+          DNS_PUT16(dest, 4);             /* RDLENGTH */
+          DNS_PUT32(dest, addr.s_addr);   /* Block IP */
+
+          t->hdr.ancount = htons(1);
+          t->replylen = (dest - t->reply);
+        }
+
+        build_reply(t, 1);
+        t->status = NEED_WRITE;
+        return TASK_CONTINUE;
+      }
+      #endif
+
+      /* Check if we're in database-free mode */
+      const char *no_database = conf_get(&Conf, "no-database", NULL);
+      int is_no_database = (no_database && (strcasecmp(no_database, "yes") == 0 ||
+                                            strcasecmp(no_database, "true") == 0 ||
+                                            strcmp(no_database, "1") == 0));
+
+      if (is_no_database) {
+        Warnx(_("DEBUG: Database-free mode - checking if %s is authoritative zone"), t->qname);
+        /* Check authoritative mode: forward (default) or memzone */
+        const char *auth_mode = conf_get(&Conf, "authoritative-mode", NULL);
+        int mode_forward = !(auth_mode && strcasecmp(auth_mode, "memzone") == 0);
+
+        if (mode_forward) {
+          /* Check if this is an authoritative zone that should bypass ACL */
+          int zone_master_port = 0;
+          char matched_zone[256] = {0};
+          const char *master_ip = find_zone_master(t->qname, &zone_master_port,
+                                                   matched_zone, sizeof(matched_zone),
+                                                   NULL, NULL);
+
+          if (master_ip) {
+            Warnx(_("DEBUG: %s is authoritative zone, forwarding to master %s:%d WITHOUT ACL"),
+                  t->qname, master_ip, zone_master_port);
+            /* Forward to zone master WITHOUT ACL check */
+            t->zone_master_forward = 1;
+            strncpy(t->zone_master_zone, matched_zone, sizeof(t->zone_master_zone)-1);
+            strncpy(t->zone_master_ip, master_ip, sizeof(t->zone_master_ip) - 1);
+            t->zone_master_port = zone_master_port;
+            recursive_fwd(t);
+            Warnx(_("DEBUG: After forwarding for %s, status=%d"), t->qname, t->status);
+            return TASK_CONTINUE;
+          } else {
+            Warnx(_("DEBUG: %s is NOT authoritative, forwarding to recursive resolvers WITH ACL"), t->qname);
+            /* Regular recursive query WITH ACL enforcement */
+            recursive_fwd(t);
+            Warnx(_("DEBUG: After forwarding for %s, status=%d"), t->qname, t->status);
+            return TASK_CONTINUE;
+          }
+        } else {
+          Warnx(_("DEBUG: memzone authoritative mode enabled - no forwarding for %s"), t->qname);
+          /* Fall through to normal resolution path (memzone/cache) */
+        }
+      }
+
       if (reply_cache_find(t)) {
 	Warnx(_("DEBUG: found cached reply for %s"), t->qname);
 	char *dest = t->reply;
@@ -956,6 +1048,24 @@ task_process_query(TASK *t, int rfd, int wfd, int efd) {
 	  Warnx(_("DEBUG: Task %s is recursive, returning TASK_CONTINUE"), t->qname);
 	  return TASK_CONTINUE;
 	} else {
+          /* If authoritative-mode=memzone produced no data, fall back to zone-master forward */
+          const char *auth_mode = conf_get(&Conf, "authoritative-mode", NULL);
+          int memzone_mode = (auth_mode && !strcasecmp(auth_mode, "memzone"));
+          if (memzone_mode && t->an.size == 0 && t->ns.size == 0 && t->ar.size == 0) {
+            int master_port = 53;
+            const char *master_ip = find_zone_master(t->qname, &master_port, NULL, 0, NULL, NULL);
+            if (master_ip) {
+              Warnx(_("DEBUG: memzone empty for %s, forwarding to master %s:%d"), t->qname, master_ip, master_port);
+              t->hdr.rd = 1;
+              t->protocol = SOCK_DGRAM;
+              t->zone_master_forward = 1;
+              strncpy(t->zone_master_ip, master_ip, sizeof(t->zone_master_ip) - 1);
+              t->zone_master_ip[sizeof(t->zone_master_ip) - 1] = '\0';
+              t->zone_master_port = master_port;
+              recursive_fwd(t);
+              return TASK_CONTINUE;
+            }
+          }
 	  Warnx(_("DEBUG: Task %s is NOT recursive, building reply"), t->qname);
 	  build_reply(t, 1);
 	  if (t->reply_cache_ok)
@@ -1288,7 +1398,12 @@ task_process_runtask(TASK *t, int rfd, int wfd, int efd) {
     return TASK_COMPLETED;
 
   case NEED_TASK_READ:
-    if (!rfd && !efd) return TASK_CONTINUE;
+    if (!rfd && !efd) {
+      static int count = 0;
+      if (count++ < 5) Warnx(_("DEBUG: NEED_TASK_READ but no rfd/efd, returning TASK_CONTINUE"));
+      return TASK_CONTINUE;
+    }
+    Warnx(_("DEBUG: NEED_TASK_READ with rfd=%d efd=%d, will call runextension"), rfd, efd);
     break;
 
   case NEED_TASK_RUN:
@@ -1301,9 +1416,14 @@ task_process_runtask(TASK *t, int rfd, int wfd, int efd) {
   }
 
   /* Call the run function */
-  if (!t->runextension) return TASK_CONTINUE;
+  if (!t->runextension) {
+    Warnx(_("DEBUG: runextension is NULL, returning TASK_CONTINUE"));
+    return TASK_CONTINUE;
+  }
 
+  Warnx(_("DEBUG: About to call runextension=%p"), (void*)t->runextension);
   res = t->runextension(t, t->extension);
+  Warnx(_("DEBUG: runextension returned res=%d"), res);
 
   return res;
 }

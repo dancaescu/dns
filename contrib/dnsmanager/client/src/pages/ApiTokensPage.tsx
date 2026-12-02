@@ -50,7 +50,15 @@ const AVAILABLE_SCOPES = [
   { value: "cloudflare:write", label: "Cloudflare: Write", description: "Manage Cloudflare records" },
 ];
 
-export function ApiTokensPage({ onLogout, user }: { onLogout: () => void; user: User | null }) {
+export function ApiTokensPage({
+  onLogout,
+  user,
+  onImpersonate,
+}: {
+  onLogout: () => void;
+  user: User | null;
+  onImpersonate?: (token: string, user: User) => void;
+}) {
   const [tokens, setTokens] = useState<Token[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showTokenModal, setShowTokenModal] = useState(false);
@@ -145,6 +153,7 @@ export function ApiTokensPage({ onLogout, user }: { onLogout: () => void; user: 
     <Layout
       user={user}
       onLogout={onLogout}
+      onImpersonate={onImpersonate}
       breadcrumbs={[{ label: "API Tokens" }]}
     >
       <div className="mx-auto max-w-7xl space-y-6">

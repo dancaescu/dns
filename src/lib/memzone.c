@@ -20,18 +20,39 @@
 /* Global memory zone context (accessible to all modules) */
 static memzone_ctx_t *global_memzone = NULL;
 
+/* Compute internal pointers based on the shared memory base */
+static void
+memzone_setup_layout(memzone_ctx_t *ctx) {
+    size_t offset = sizeof(memzone_ctx_t);
+    char *base = (char *)ctx->shm_base;
+
+    ctx->zone_hash = (zone_entry_t **)(base + offset);
+    offset += sizeof(zone_entry_t *) * MEMZONE_HASH_SIZE;
+
+    ctx->soa_pool = (mem_soa_t *)(base + offset);
+    offset += sizeof(mem_soa_t) * MEMZONE_MAX_ZONES;
+
+    ctx->rr_pool = (mem_rr_t *)(base + offset);
+    offset += sizeof(mem_rr_t) * MEMZONE_MAX_RECORDS;
+
+    ctx->acl_pool = (mem_acl_t *)(base + offset);
+}
+
 /**
  * djb2 hash function for strings
  */
 uint32_t memzone_hash_name(const char *name) {
-    uint32_t hash = 5381;
-    int c;
+    if (!name) return 0;
 
-    while ((c = *name++)) {
-        /* Convert to lowercase for case-insensitive DNS */
-        if (c >= 'A' && c <= 'Z') {
-            c = c + ('a' - 'A');
-        }
+    char buf[MEMZONE_NAME_MAX] = {0};
+    strncpy(buf, name, sizeof(buf) - 1);
+    size_t len = strlen(buf);
+    if (len && buf[len - 1] == '.') buf[len - 1] = '\0';
+
+    uint32_t hash = 5381;
+    for (const char *p = buf; *p; ++p) {
+        int c = *p;
+        if (c >= 'A' && c <= 'Z') c = c + ('a' - 'A');
         hash = ((hash << 5) + hash) + c; /* hash * 33 + c */
     }
 
@@ -86,59 +107,47 @@ memzone_ctx_t *memzone_init(int create) {
     /* If creating, initialize structure in shared memory */
     if (create) {
         memset(shm_base, 0, MEMZONE_SHM_SIZE);
-        ctx = (memzone_ctx_t *)shm_base;
+    }
 
-        ctx->shm_fd = shm_fd;
-        ctx->shm_base = shm_base;
+    ctx = (memzone_ctx_t *)shm_base;
+    ctx->shm_fd = shm_fd;
+    ctx->shm_base = shm_base;
+    ctx->shm_size = MEMZONE_SHM_SIZE;
+
+    /* Always rebuild layout pointers (stored pointers are not safe across attach) */
+    memzone_setup_layout(ctx);
+
+    /* Detect stale or invalid state when attaching to an existing segment */
+    int reset_state = create;
+    if (!reset_state) {
+        /* Only reset if the layout pointers are clearly invalid */
+        if (!ctx->zone_hash || !ctx->soa_pool || !ctx->rr_pool || !ctx->acl_pool) {
+            reset_state = 1;
+        }
+    }
+
+    if (reset_state) {
+        /* Preserve file descriptor/base while clearing old contents */
+        int saved_fd = ctx->shm_fd;
+        void *saved_base = ctx->shm_base;
+
+        memset(ctx, 0, MEMZONE_SHM_SIZE);
+
+        ctx->shm_fd = saved_fd;
+        ctx->shm_base = saved_base;
         ctx->shm_size = MEMZONE_SHM_SIZE;
-        ctx->zone_count = 0;
-        ctx->record_count = 0;
-        ctx->queries = 0;
-        ctx->hits = 0;
-        ctx->misses = 0;
-        ctx->created = time(NULL);
 
-        /* Initialize pools at offsets after main structure */
-        size_t offset = sizeof(memzone_ctx_t);
+        memzone_setup_layout(ctx);
 
-        /* Zone hash table */
-        ctx->zone_hash = (zone_entry_t **)((char *)shm_base + offset);
-        offset += sizeof(zone_entry_t *) * MEMZONE_HASH_SIZE;
-
-        /* SOA pool */
-        ctx->soa_pool = (mem_soa_t *)((char *)shm_base + offset);
-        offset += sizeof(mem_soa_t) * MEMZONE_MAX_ZONES;
-        ctx->soa_pool_used = 0;
-
-        /* RR pool */
-        ctx->rr_pool = (mem_rr_t *)((char *)shm_base + offset);
-        offset += sizeof(mem_rr_t) * MEMZONE_MAX_RECORDS;
-        ctx->rr_pool_used = 0;
-
-        /* ACL pool */
-        ctx->acl_pool = (mem_acl_t *)((char *)shm_base + offset);
-        offset += sizeof(mem_acl_t) * MEMZONE_MAX_ACL_RULES;
-        ctx->acl_pool_used = 0;
-        ctx->acl_head = NULL;
-        ctx->acl_count = 0;
-
-        /* Initialize rwlock */
         pthread_rwlockattr_t attr;
         pthread_rwlockattr_init(&attr);
         pthread_rwlockattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
         pthread_rwlock_init(&ctx->lock, &attr);
         pthread_rwlockattr_destroy(&attr);
 
-        Notice(_("In-memory zone storage initialized: %d zones, %d records capacity"),
-               MEMZONE_MAX_ZONES, MEMZONE_MAX_RECORDS);
-    } else {
-        /* Attach to existing shared memory */
-        ctx = (memzone_ctx_t *)shm_base;
-        ctx->shm_fd = shm_fd;
-        ctx->shm_base = shm_base;
+        ctx->created = time(NULL);
 
-        Notice(_("Attached to existing in-memory zone storage: %u zones, %u records"),
-               ctx->zone_count, ctx->record_count);
+        Notice(_("Reset in-memory zone storage (fresh start)"));
     }
 
     global_memzone = ctx;
@@ -151,9 +160,41 @@ memzone_ctx_t *memzone_init(int create) {
 void memzone_free(memzone_ctx_t *ctx) {
     if (!ctx) return;
 
+    int fd = ctx->shm_fd;
+    void *base = ctx->shm_base;
+    size_t size = ctx->shm_size;
+
     pthread_rwlock_destroy(&ctx->lock);
-    munmap(ctx->shm_base, ctx->shm_size);
-    close(ctx->shm_fd);
+    if (base && size) {
+        munmap(base, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    if (ctx == global_memzone) {
+        global_memzone = NULL;
+    }
+}
+
+/**
+ * Detach from an existing memzone without destroying shared locks.
+ * This is safer when multiple processes are attached (e.g., mydns server
+ * plus mydns-xfer helper). The OS will clean up mappings on exit.
+ */
+void memzone_detach(memzone_ctx_t *ctx) {
+    if (!ctx) return;
+
+    int fd = ctx->shm_fd;
+    void *base = ctx->shm_base;
+    size_t size = ctx->shm_size;
+
+    if (base && size) {
+        munmap(base, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
 
     if (ctx == global_memzone) {
         global_memzone = NULL;
@@ -274,7 +315,7 @@ int memzone_delete_zone(memzone_ctx_t *ctx, uint32_t zone_id) {
  * Find zone by ID
  */
 zone_entry_t *memzone_find_zone(memzone_ctx_t *ctx, uint32_t zone_id) {
-    if (!ctx) return NULL;
+    if (!ctx || !ctx->zone_hash) return NULL;
 
     /* Linear search through all hash buckets */
     for (int i = 0; i < MEMZONE_HASH_SIZE; i++) {
@@ -294,18 +335,30 @@ zone_entry_t *memzone_find_zone(memzone_ctx_t *ctx, uint32_t zone_id) {
  * Find zone by name
  */
 zone_entry_t *memzone_find_zone_by_name(memzone_ctx_t *ctx, const char *origin) {
-    if (!ctx || !origin) return NULL;
+    if (!ctx || !origin || !ctx->zone_hash) return NULL;
 
-    uint32_t hash = memzone_hash_name(origin);
+    /* Normalize by stripping trailing dot for comparison */
+    char key[MEMZONE_NAME_MAX] = {0};
+    strncpy(key, origin, sizeof(key) - 1);
+    size_t klen = strlen(key);
+    if (klen && key[klen - 1] == '.') key[klen - 1] = '\0';
+
+    uint32_t hash = memzone_hash_name(key);
     zone_entry_t *zone = ctx->zone_hash[hash];
 
     while (zone) {
-        if (zone->soa && strcasecmp(zone->soa->origin, origin) == 0) {
-            return zone;
+        if (zone->soa) {
+            char zname[MEMZONE_NAME_MAX] = {0};
+            strncpy(zname, zone->soa->origin, sizeof(zname) - 1);
+            size_t zlen = strlen(zname);
+            if (zlen && zname[zlen - 1] == '.') zname[zlen - 1] = '\0';
+
+            if (strcasecmp(zname, key) == 0) {
+                return zone;
+            }
         }
         zone = zone->next;
     }
-
     return NULL;
 }
 
@@ -422,7 +475,7 @@ int memzone_query(memzone_ctx_t *ctx, uint32_t zone_id, const char *name,
  * Get SOA record for a zone
  */
 mem_soa_t *memzone_get_soa(memzone_ctx_t *ctx, uint32_t zone_id) {
-    if (!ctx) return NULL;
+    if (!ctx || !ctx->zone_hash) return NULL;
 
     memzone_read_lock(ctx);
 
@@ -437,7 +490,7 @@ mem_soa_t *memzone_get_soa(memzone_ctx_t *ctx, uint32_t zone_id) {
  * Check if a zone exists in memory
  */
 int memzone_zone_exists(memzone_ctx_t *ctx, uint32_t zone_id) {
-    if (!ctx) return -1;
+    if (!ctx || !ctx->zone_hash) return 0;
 
     memzone_read_lock(ctx);
     zone_entry_t *zone = memzone_find_zone(ctx, zone_id);
@@ -476,15 +529,11 @@ int memzone_load_from_db(memzone_ctx_t *ctx, SQL *db) {
 
     /* Query all slave zones from database */
     const char *query = "SELECT id, origin, ns, mbox, serial, refresh, retry, expire, "
-                       "minimum, ttl, active FROM soa WHERE slave_mode = TRUE AND active = 'Y'";
-
-    if (sql_query(db, query, strlen(query)) < 0) {
-        Warnx(_("Failed to load slave zones from database"));
-        return -1;
-    }
+                       "minimum, ttl, use_geoip, active FROM soa WHERE slave_mode = TRUE AND active = 'Y'";
 
     MYSQL_RES *res = sql_query(db, query, strlen(query));
     if (!res) {
+        Warnx(_("Failed to load slave zones from database"));
         return -1;
     }
 
@@ -503,7 +552,8 @@ int memzone_load_from_db(memzone_ctx_t *ctx, SQL *db) {
         soa.expire = atoi(row[7]);
         soa.minimum = atoi(row[8]);
         soa.ttl = atoi(row[9]);
-        soa.active = (row[10][0] == 'Y') ? 1 : 0;
+        soa.use_geoip = GETBOOL(row[10]);
+        soa.active = (row[11][0] == 'Y') ? 1 : 0;
         soa.updated = time(NULL);
 
         if (memzone_add_zone(ctx, &soa) == 0) {

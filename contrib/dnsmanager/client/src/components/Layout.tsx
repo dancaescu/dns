@@ -23,6 +23,7 @@ interface LayoutProps {
   breadcrumbs?: BreadcrumbItem[];
   title?: string;
   subtitle?: string;
+  onImpersonate?: (token: string, user: User) => void;
 }
 
 export function Layout({
@@ -33,6 +34,7 @@ export function Layout({
   breadcrumbs,
   title,
   subtitle,
+  onImpersonate,
 }: LayoutProps) {
   return (
     <div className="flex h-screen overflow-hidden">
@@ -48,6 +50,7 @@ export function Layout({
           onLogout={onLogout}
           onSupportClick={onSupportClick}
           user={user}
+          onImpersonate={onImpersonate}
         />
 
         {/* Page Content */}

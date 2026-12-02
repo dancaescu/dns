@@ -1,0 +1,29 @@
+[Unit]
+Description=DNS Manager coordinated DNSSEC worker
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dnsmanager-worker
+Group=dnsmanager-worker
+WorkingDirectory=/var/www/nsadmin.multitel.net/server
+Environment=NODE_ENV=production
+Environment=DNSMANAGER_DATABASE_CONFIG=/etc/multitel/dnsmanager-worker-database.ini
+Environment=DNSMANAGER_COORDINATION_CONFIG=/etc/multitel/dnsmanager-worker-coordination.json
+Environment=DNSMANAGER_DNSSEC_KEY=/etc/multitel/dnsmanager-dnssec.key
+Environment=DNSMANAGER_SIGNER_CONFIG=/etc/multitel/dnsmanager-signer.json
+ExecStart=/usr/bin/flock --nonblock /run/dnsmanager-worker/worker.lock /usr/bin/node /var/www/nsadmin.multitel.net/server/dist/worker-main.js
+RuntimeDirectory=dnsmanager-worker
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+[Unit]
+Description=DNS Manager API (nsadmin.multitel.net)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/var/www/nsadmin.multitel.net/server
+Environment=NODE_ENV=production
+Environment=DNSMANAGER_DATABASE_CONFIG=/etc/multitel/dnsmanager-database.ini
+Environment=PORT=4000
+Environment=DNSMANAGER_ORIGIN=https://nsadmin.multitel.net
+Environment=CLOUDFLARE_CONFIG=/etc/multitel/dnsmanager-cloudflare.ini
+Environment=DNSMANAGER_MAIL_CONFIG=/etc/multitel/dnsmanager-mail.ini
+ExecStart=/usr/bin/node /var/www/nsadmin.multitel.net/server/dist/index.js
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,702 +1,259 @@
-/*
- * dnssec-query.c - DNSSEC query response integration
- * Date: 2025-11-28
- *
- * Integrates DNSSEC records into query responses:
- * - Add RRSIG records when DO bit is set
- * - Serve DNSKEY records on request
- * - Serve NSEC/NSEC3 for NXDOMAIN
+/* DNSSEC response adapter for the independently verified local projection.
+ * Signatures and DNSSEC RDATA are already in wire format; never reconstruct a
+ * signature from loosely related SQL columns. Ordinary resolution is unchanged.
  */
-
 #include "named.h"
 #include "dnssec-query.h"
-#include <string.h>
-#include <stdlib.h>
-#include <time.h>
-#include <stdint.h>
+#include <ctype.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
-/* External references */
-extern SQL *sql;  /* Global SQL connection from db.c */
+typedef struct {
+    uint32_t id;
+    char origin[256];
+    int nsec3;
+    unsigned int iterations;
+    unsigned char salt[32];
+    size_t saltlen;
+} signed_zone;
 
-/* Helper to write uint16_t in network byte order */
-static inline void
-write_uint16(unsigned char *buf, uint16_t val) {
-    buf[0] = (val >> 8) & 0xFF;
-    buf[1] = val & 0xFF;
+static int lower_name(char *out, const char *name, const char *origin) {
+    size_t n;
+    if (!name || !*name || !strcmp(name,"@")) name=origin;
+    if (!name || !*name) return 0;
+    n=strlen(name);
+    if (!n || n>253) return 0;
+    if (name[n-1]=='.') snprintf(out,256,"%s",name);
+    else if (origin && *origin) {
+        if (n+strlen(origin)+1>254) return 0;
+        snprintf(out,256,"%s.%s",name,origin);
+    } else snprintf(out,256,"%s.",name);
+    for (n=0;out[n];n++) out[n]=(char)tolower((unsigned char)out[n]);
+    return 1;
 }
 
-/* Helper to write uint32_t in network byte order */
-static inline void
-write_uint32(unsigned char *buf, uint32_t val) {
-    buf[0] = (val >> 24) & 0xFF;
-    buf[1] = (val >> 16) & 0xFF;
-    buf[2] = (val >> 8) & 0xFF;
-    buf[3] = val & 0xFF;
-}
-
-/* Helper to convert DNS type string to uint16_t */
-static uint16_t
-dns_type_str_to_num(const char *type_str) {
-    /* Map common type strings to type numbers */
-    if (strcmp(type_str, "A") == 0) return 1;
-    if (strcmp(type_str, "NS") == 0) return 2;
-    if (strcmp(type_str, "CNAME") == 0) return 5;
-    if (strcmp(type_str, "SOA") == 0) return 6;
-    if (strcmp(type_str, "PTR") == 0) return 12;
-    if (strcmp(type_str, "MX") == 0) return 15;
-    if (strcmp(type_str, "TXT") == 0) return 16;
-    if (strcmp(type_str, "AAAA") == 0) return 28;
-    if (strcmp(type_str, "DNSKEY") == 0) return 48;
-    return 1; /* Default to A */
-}
-
-/* Helper to decode base64 string */
-static int
-base64_decode(const char *input, unsigned char *output, size_t max_len) {
-    static const unsigned char d[] = {
-        66,66,66,66,66,66,66,66,66,66,64,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,62,66,66,66,63,52,53,
-        54,55,56,57,58,59,60,61,66,66,66,65,66,66,66, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-        10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,66,66,66,66,66,66,26,27,28,
-        29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,66,
-        66,66,66,66,66,66};
-
-    size_t in_len = strlen(input);
-    size_t out_len = 0;
-    unsigned char buf[4];
-    int i, j;
-
-    for (i = 0, j = 0; i < in_len && out_len < max_len;) {
-        unsigned char c = input[i++];
-        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-        if (d[c] == 66 || d[c] == 64) continue; /* Invalid or padding */
-
-        buf[j++] = d[c];
-        if (j == 4) {
-            if (out_len + 3 > max_len) break;
-            output[out_len++] = (buf[0] << 2) | (buf[1] >> 4);
-            output[out_len++] = (buf[1] << 4) | (buf[2] >> 2);
-            output[out_len++] = (buf[2] << 6) | buf[3];
-            j = 0;
-        }
-    }
-
-    if (j >= 2 && out_len < max_len) {
-        output[out_len++] = (buf[0] << 2) | (buf[1] >> 4);
-        if (j >= 3 && out_len < max_len) {
-            output[out_len++] = (buf[1] << 4) | (buf[2] >> 2);
-        }
-    }
-
-    return out_len;
-}
-
-/* Helper to encode domain name in wire format */
-static int
-encode_domain_name(const char *name, unsigned char *buf, size_t max_len) {
-    size_t len = strlen(name);
-    size_t pos = 0;
-    const char *label_start = name;
-    const char *p = name;
-
-    while (*p && pos < max_len - 1) {
-        if (*p == '.') {
-            size_t label_len = p - label_start;
-            if (label_len > 0 && label_len <= 63 && pos + label_len + 1 < max_len) {
-                buf[pos++] = label_len;
-                memcpy(buf + pos, label_start, label_len);
-                pos += label_len;
-            }
-            label_start = p + 1;
-        }
-        p++;
-    }
-
-    /* Handle final label if not ending with dot */
-    if (label_start < p && *label_start) {
-        size_t label_len = p - label_start;
-        if (label_len > 0 && label_len <= 63 && pos + label_len + 1 < max_len) {
-            buf[pos++] = label_len;
-            memcpy(buf + pos, label_start, label_len);
-            pos += label_len;
-        }
-    }
-
-    /* Add root label */
-    if (pos < max_len) {
-        buf[pos++] = 0;
-    }
-
-    return pos;
-}
-
-/* Parse timestamp string (YYYY-MM-DD HH:MM:SS) to Unix timestamp */
-static uint32_t
-parse_timestamp(const char *ts_str) {
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-
-    if (sscanf(ts_str, "%d-%d-%d %d:%d:%d",
-               &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-               &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
-        tm.tm_year -= 1900;
-        tm.tm_mon -= 1;
-        return (uint32_t)mktime(&tm);
-    }
-
-    return 0;
-}
-
-/*
- * Build RRSIG RDATA in wire format (RFC 4034 Section 3)
- * Returns length of encoded data, or 0 on error
- */
-static size_t
-build_rrsig_rdata(unsigned char *rdata, size_t max_len, SQL_ROW row, const char *rrset_type_str) {
-    /* Row format: algorithm, labels, original_ttl, signature_expiration,
-                   signature_inception, key_tag, signer_name, signature */
-    size_t pos = 0;
-    uint16_t type_covered, key_tag;
-    uint8_t algorithm, labels;
-    uint32_t original_ttl, sig_exp, sig_inc;
-    unsigned char sig_buf[512];
-    int sig_len;
-
-    if (!row[0] || !row[1] || !row[2] || !row[3] || !row[4] || !row[5] || !row[6] || !row[7]) {
-        return 0;
-    }
-
-    /* Parse fields from database row */
-    type_covered = dns_type_str_to_num(rrset_type_str);
-    algorithm = atoi(row[0]);
-    labels = atoi(row[1]);
-    original_ttl = atoi(row[2]);
-    sig_exp = parse_timestamp(row[3]);
-    sig_inc = parse_timestamp(row[4]);
-    key_tag = atoi(row[5]);
-
-    /* Decode base64 signature */
-    sig_len = base64_decode(row[7], sig_buf, sizeof(sig_buf));
-    if (sig_len <= 0) {
-        return 0;
-    }
-
-    /* Build RRSIG RDATA */
-    if (pos + 18 > max_len) return 0;
-
-    write_uint16(rdata + pos, type_covered); pos += 2;
-    rdata[pos++] = algorithm;
-    rdata[pos++] = labels;
-    write_uint32(rdata + pos, original_ttl); pos += 4;
-    write_uint32(rdata + pos, sig_exp); pos += 4;
-    write_uint32(rdata + pos, sig_inc); pos += 4;
-    write_uint16(rdata + pos, key_tag); pos += 2;
-
-    /* Encode signer's name */
-    int name_len = encode_domain_name(row[6], rdata + pos, max_len - pos);
-    if (name_len <= 0) return 0;
-    pos += name_len;
-
-    /* Append signature */
-    if (pos + sig_len > max_len) return 0;
-    memcpy(rdata + pos, sig_buf, sig_len);
-    pos += sig_len;
-
-    return pos;
-}
-
-/*
- * Build DNSKEY RDATA in wire format (RFC 4034 Section 2)
- * Returns length of encoded data, or 0 on error
- */
-static size_t
-build_dnskey_rdata(unsigned char *rdata, size_t max_len, SQL_ROW row) {
-    /* Row format: algorithm, key_tag, key_type, public_key */
-    size_t pos = 0;
-    uint16_t flags;
-    uint8_t protocol = 3; /* Always 3 for DNSSEC */
-    uint8_t algorithm;
-    unsigned char key_buf[512];
-    int key_len;
-
-    if (!row[0] || !row[1] || !row[2] || !row[3]) {
-        return 0;
-    }
-
-    algorithm = atoi(row[0]);
-    const char *key_type = row[2];
-
-    /* Set flags: bit 7 = Zone Key, bit 15 = Secure Entry Point (for KSK) */
-    flags = 256; /* Zone Key flag */
-    if (strcmp(key_type, "KSK") == 0 || strcmp(key_type, "CSK") == 0) {
-        flags |= 1; /* SEP flag for KSK/CSK */
-    }
-
-    /* Decode base64 public key */
-    key_len = base64_decode(row[3], key_buf, sizeof(key_buf));
-    if (key_len <= 0) {
-        return 0;
-    }
-
-    /* Build DNSKEY RDATA */
-    if (pos + 4 + key_len > max_len) return 0;
-
-    write_uint16(rdata + pos, flags); pos += 2;
-    rdata[pos++] = protocol;
-    rdata[pos++] = algorithm;
-    memcpy(rdata + pos, key_buf, key_len);
-    pos += key_len;
-
-    return pos;
-}
-
-/*
- * Build NSEC3 RDATA in wire format (RFC 5155 Section 3)
- * Returns length of encoded data, or 0 on error
- */
-static size_t
-build_nsec3_rdata(unsigned char *rdata, size_t max_len, SQL_ROW row) {
-    /* Row format: hash_algorithm, flags, iterations, salt, hash, next_hash, types */
-    size_t pos = 0;
-    uint8_t hash_algo, flags;
-    uint16_t iterations;
-    unsigned char salt_buf[128], next_hash_buf[128];
-    int salt_len, next_hash_len;
-
-    if (!row[0] || !row[1] || !row[2] || !row[3] || !row[5]) {
-        return 0;
-    }
-
-    hash_algo = atoi(row[0]);
-    flags = atoi(row[1]);
-    iterations = atoi(row[2]);
-
-    /* Decode hex salt */
-    salt_len = 0;
-    if (row[3] && strlen(row[3]) > 0 && strcmp(row[3], "-") != 0) {
-        /* Simple hex decode */
-        const char *hex = row[3];
-        while (*hex && salt_len < sizeof(salt_buf)) {
-            if (sscanf(hex, "%2hhx", &salt_buf[salt_len]) == 1) {
-                salt_len++;
-                hex += 2;
-            } else {
-                break;
-            }
-        }
-    }
-
-    /* Decode hex next hash */
-    next_hash_len = 0;
-    const char *hex = row[5];
-    while (*hex && next_hash_len < sizeof(next_hash_buf)) {
-        if (sscanf(hex, "%2hhx", &next_hash_buf[next_hash_len]) == 1) {
-            next_hash_len++;
-            hex += 2;
-        } else {
-            break;
-        }
-    }
-
-    if (next_hash_len <= 0) return 0;
-
-    /* Build NSEC3 RDATA */
-    if (pos + 5 + salt_len + 1 + next_hash_len > max_len) return 0;
-
-    rdata[pos++] = hash_algo;
-    rdata[pos++] = flags;
-    write_uint16(rdata + pos, iterations); pos += 2;
-    rdata[pos++] = salt_len;
-    if (salt_len > 0) {
-        memcpy(rdata + pos, salt_buf, salt_len);
-        pos += salt_len;
-    }
-    rdata[pos++] = next_hash_len;
-    memcpy(rdata + pos, next_hash_buf, next_hash_len);
-    pos += next_hash_len;
-
-    /* TODO: Add type bitmap from row[6] */
-    /* For now, we'll add a simple bitmap indicating A record exists */
-    rdata[pos++] = 0; /* Window block 0 */
-    rdata[pos++] = 1; /* Bitmap length */
-    rdata[pos++] = 0x40; /* Bit 1 set (A record) */
-
-    return pos;
-}
-
-/* Check if EDNS0 DO (DNSSEC OK) bit is set in query */
-static int
-query_wants_dnssec(TASK *t) {
-    /* TODO: Parse EDNS0 OPT record from query to check DO bit */
-    /* For now, check if dnssec is globally enabled */
-    (void)t;  /* Unused for now */
-    return dnssec_enabled;
-}
-
-/*
- * Add RRSIG records for an RRset to the response
- */
-static int
-add_rrsig_for_rrset(TASK *t, datasection_t section, const char *rrset_name,
-                    dns_qtype_t rrset_type, uint32_t zone_id) {
-    SQL_RES *res = NULL;
-    SQL_ROW row;
-    char query[1024];
-    const char *type_str = mydns_qtype_str(rrset_type);
-    int count = 0;
-
-    /* Query dnssec_signatures table for matching RRSIGs */
-    snprintf(query, sizeof(query),
-             "SELECT algorithm, labels, original_ttl, signature_expiration, "
-             "signature_inception, key_tag, signer_name, signature "
-             "FROM dnssec_signatures "
-             "WHERE zone_id = %u AND name = '%s' AND type = '%s' "
-             "AND signature_expiration > NOW() "
-             "LIMIT 10",
-             zone_id, rrset_name, type_str);
-
-    if (!(res = sql_query(sql, query, strlen(query)))) {
-        Warnx("DNSSEC: Failed to query signatures for %s/%s", rrset_name, type_str);
-        return 0;
-    }
-
-    /* Add each RRSIG to the response */
-    while ((row = sql_getrow(res, NULL))) {
-        unsigned char rdata[1024];
-        size_t rdlen;
-        MYDNS_RR *rr;
-
-        /* Build RRSIG RDATA in wire format */
-        rdlen = build_rrsig_rdata(rdata, sizeof(rdata), row, type_str);
-        if (rdlen == 0) {
-            Warnx("DNSSEC: Failed to build RRSIG RDATA for %s/%s", rrset_name, type_str);
-            continue;
-        }
-
-        /* Create MYDNS_RR structure */
-        rr = (MYDNS_RR *)malloc(sizeof(MYDNS_RR));
-        if (!rr) {
-            Warnx("DNSSEC: Failed to allocate MYDNS_RR for RRSIG");
-            continue;
-        }
-        memset(rr, 0, sizeof(MYDNS_RR));
-
-        /* Set RR fields */
-        rr->id = 0;
-        rr->zone = zone_id;
-        rr->type = DNS_QTYPE_RRSIG;
-        rr->class = DNS_CLASS_IN;
-        rr->ttl = 3600; /* TODO: Use actual TTL from config */
-        rr->aux = 0;
-
-        /* Set name - using strdup() for safe string duplication (CWE-120 fix) */
-        rr->_name = strdup(rrset_name);
-        if (!rr->_name) {
-            free(rr);
-            continue;
-        }
-
-        /* Set RDATA */
-        rr->_data.len = rdlen;
-        rr->_data.value = malloc(rdlen);
-        if (!rr->_data.value) {
-            free(rr->_name);
-            free(rr);
-            continue;
-        }
-        memcpy(rr->_data.value, rdata, rdlen);
-
-        /* Add to response */
-        rrlist_add(t, section, DNS_RRTYPE_RR, (void *)rr, (char *)rrset_name);
-
-        /* Free the RR (rrlist_add makes a copy) */
-        free(rr->_data.value);
-        free(rr->_name);
-        free(rr);
-
-        count++;
-    }
-
-    sql_free(res);
-
-    return count;
-}
-
-/*
- * Add DNSKEY records for a zone
- */
-static int
-add_dnskey_records(TASK *t, datasection_t section, uint32_t zone_id, const char *zone_name) {
-    SQL_RES *res = NULL;
-    SQL_ROW row;
-    char query[1024];
-    int count = 0;
-
-    /* Query dnssec_keys table for active keys */
-    snprintf(query, sizeof(query),
-             "SELECT algorithm, key_tag, key_type, public_key "
-             "FROM dnssec_keys "
-             "WHERE zone_id = %u AND status = 'active' "
-             "ORDER BY key_type ASC "
-             "LIMIT 10",
-             zone_id);
-
-    if (!(res = sql_query(sql, query, strlen(query)))) {
-        Warnx("DNSSEC: Failed to query DNSKEY records for zone %u", zone_id);
-        return 0;
-    }
-
-    /* Add each DNSKEY to the response */
-    while ((row = sql_getrow(res, NULL))) {
-        unsigned char rdata[1024];
-        size_t rdlen;
-        MYDNS_RR *rr;
-
-        /* Build DNSKEY RDATA in wire format */
-        rdlen = build_dnskey_rdata(rdata, sizeof(rdata), row);
-        if (rdlen == 0) {
-            Warnx("DNSSEC: Failed to build DNSKEY RDATA for zone %s", zone_name);
-            continue;
-        }
-
-        /* Create MYDNS_RR structure */
-        rr = (MYDNS_RR *)malloc(sizeof(MYDNS_RR));
-        if (!rr) {
-            Warnx("DNSSEC: Failed to allocate MYDNS_RR for DNSKEY");
-            continue;
-        }
-        memset(rr, 0, sizeof(MYDNS_RR));
-
-        /* Set RR fields */
-        rr->id = 0;
-        rr->zone = zone_id;
-        rr->type = DNS_QTYPE_DNSKEY;
-        rr->class = DNS_CLASS_IN;
-        rr->ttl = 3600;
-        rr->aux = 0;
-
-        /* Set name - using strdup() for safe string duplication (CWE-120 fix) */
-        rr->_name = strdup(zone_name);
-        if (!rr->_name) {
-            free(rr);
-            continue;
-        }
-
-        /* Set RDATA */
-        rr->_data.len = rdlen;
-        rr->_data.value = malloc(rdlen);
-        if (!rr->_data.value) {
-            free(rr->_name);
-            free(rr);
-            continue;
-        }
-        memcpy(rr->_data.value, rdata, rdlen);
-
-        /* Add to response */
-        rrlist_add(t, section, DNS_RRTYPE_RR, (void *)rr, (char *)zone_name);
-
-        /* Free the RR (rrlist_add makes a copy) */
-        free(rr->_data.value);
-        free(rr->_name);
-        free(rr);
-
-        count++;
-    }
-
-    sql_free(res);
-
-    return count;
-}
-
-/*
- * Add NSEC3 record for NXDOMAIN response
- */
-static int
-add_nsec3_for_nxdomain(TASK *t, uint32_t zone_id, const char *zone_name, const char *qname) {
-    SQL_RES *res = NULL;
-    SQL_ROW row;
-    char query[1024];
-    int count = 0;
-
-    (void)qname; /* Unused for now - TODO: find closest encloser */
-
-    /* Query dnssec_nsec3 table for closest encloser */
-    snprintf(query, sizeof(query),
-             "SELECT hash_algorithm, flags, iterations, salt, hash, next_hash, types "
-             "FROM dnssec_nsec3 "
-             "WHERE zone_id = %u "
-             "ORDER BY hash "
-             "LIMIT 3",
-             zone_id);
-
-    if (!(res = sql_query(sql, query, strlen(query)))) {
-        Warnx("DNSSEC: Failed to query NSEC3 records for zone %u", zone_id);
-        return 0;
-    }
-
-    /* Add NSEC3 records to the response */
-    while ((row = sql_getrow(res, NULL))) {
-        unsigned char rdata[1024];
-        size_t rdlen;
-        MYDNS_RR *rr;
-        char nsec3_name[256];
-
-        /* Build NSEC3 RDATA in wire format */
-        rdlen = build_nsec3_rdata(rdata, sizeof(rdata), row);
-        if (rdlen == 0) {
-            Warnx("DNSSEC: Failed to build NSEC3 RDATA for zone %s", zone_name);
-            continue;
-        }
-
-        /* Construct NSEC3 owner name: <hash>.zone */
-        if (row[4] && strlen(row[4]) > 0) {
-            snprintf(nsec3_name, sizeof(nsec3_name), "%.32s.%s", row[4], zone_name);
-        } else {
-            continue;
-        }
-
-        /* Create MYDNS_RR structure */
-        rr = (MYDNS_RR *)malloc(sizeof(MYDNS_RR));
-        if (!rr) {
-            Warnx("DNSSEC: Failed to allocate MYDNS_RR for NSEC3");
-            continue;
-        }
-        memset(rr, 0, sizeof(MYDNS_RR));
-
-        /* Set RR fields */
-        rr->id = 0;
-        rr->zone = zone_id;
-        rr->type = DNS_QTYPE_NSEC3;
-        rr->class = DNS_CLASS_IN;
-        rr->ttl = 3600;
-        rr->aux = 0;
-
-        /* Set name - using strdup() for safe string duplication (CWE-120 fix) */
-        rr->_name = strdup(nsec3_name);
-        if (!rr->_name) {
-            free(rr);
-            continue;
-        }
-
-        /* Set RDATA */
-        rr->_data.len = rdlen;
-        rr->_data.value = malloc(rdlen);
-        if (!rr->_data.value) {
-            free(rr->_name);
-            free(rr);
-            continue;
-        }
-        memcpy(rr->_data.value, rdata, rdlen);
-
-        /* Add to AUTHORITY section */
-        rrlist_add(t, AUTHORITY, DNS_RRTYPE_RR, (void *)rr, nsec3_name);
-
-        /* Free the RR (rrlist_add makes a copy) */
-        free(rr->_data.value);
-        free(rr->_name);
-        free(rr);
-
-        count++;
-    }
-
-    sql_free(res);
-
-    return count;
-}
-
-/*
- * Check if DNSSEC is enabled for a zone
- */
-static int
-zone_has_dnssec(TASK *t, uint32_t zone_id) {
-    SQL_RES *res = NULL;
-    SQL_ROW row;
-    char query[256];
-    int enabled = 0;
-
-    (void)t;  /* Unused for now */
-
-    /* Query dnssec_config table */
-    snprintf(query, sizeof(query),
-             "SELECT dnssec_enabled FROM dnssec_config WHERE zone_id = %u",
-             zone_id);
-
-    if ((res = sql_query(sql, query, strlen(query)))) {
-        if ((row = sql_getrow(res, NULL))) {
-            enabled = (row[0] && (atoi(row[0]) == 1 || strcasecmp(row[0], "TRUE") == 0));
+static int load_zone(uint32_t id, signed_zone *z) {
+    char query[512];SQL_RES *res;SQL_ROW row;
+    memset(z,0,sizeof(*z));z->id=id;
+    snprintf(query,sizeof(query),"SELECT s.origin,c.nsec_mode FROM soa s JOIN dnssec_config c ON c.zone_id=s.id WHERE s.id=%u AND c.dnssec_enabled=1",id);
+    res=sql_query(sql,query,strlen(query));if(!res)return 0;
+    row=sql_getrow(res,NULL);
+    if(!row || !row[0] || !lower_name(z->origin,row[0],NULL)){sql_free(res);return 0;}
+    z->nsec3=row[1] && !strcmp(row[1],"NSEC3");sql_free(res);
+    if(z->nsec3) {
+        size_t i;unsigned int byte;
+        snprintf(query,sizeof(query),"SELECT iterations,salt FROM dnssec_nsec3 WHERE zone_id=%u AND valid_until>NOW() LIMIT 1",id);
+        res=sql_query(sql,query,strlen(query));if(!res)return 0;
+        row=sql_getrow(res,NULL);if(!row || !row[0]){sql_free(res);return 0;}
+        z->iterations=(unsigned int)strtoul(row[0],NULL,10);
+        if(z->iterations>150){sql_free(res);return 0;}
+        if(row[1])for(i=0;row[1][i] && row[1][i+1] && z->saltlen<sizeof(z->salt);i+=2) {
+            if(sscanf(row[1]+i,"%2x",&byte)!=1){sql_free(res);return 0;}
+            z->salt[z->saltlen++]=(unsigned char)byte;
         }
         sql_free(res);
     }
-
-    return enabled;
+    return 1;
 }
 
-/*
- * Main entry point: Add DNSSEC records to response
- * Call this after adding regular records to the response
- */
-void
-dnssec_add_to_response(TASK *t, datasection_t section, uint32_t zone_id,
-                       const char *zone_name, const char *rrset_name,
-                       dns_qtype_t rrset_type) {
-    /* Skip if DNSSEC not globally enabled */
-    if (!dnssec_enabled) {
-        return;
+static int duplicate_wire(RRLIST *list,const char *name,unsigned int type,const char *data,size_t len) {
+    RR *r;for(r=list->head;r;r=r->next)if(r->rrtype==DNS_RRTYPE_RR) {
+        MYDNS_RR *rr=r->rr;
+        if(rr->type==type && !strcasecmp((char*)r->name,name) && rr->_data.len==len && !memcmp(rr->_data.value,data,len))return 1;
     }
-
-    /* Skip if zone doesn't have DNSSEC enabled */
-    if (!zone_has_dnssec(t, zone_id)) {
-        return;
-    }
-
-    /* Skip if client doesn't want DNSSEC (no DO bit) */
-    if (!query_wants_dnssec(t)) {
-        return;
-    }
-
-    /* If this is a DNSKEY query, serve the keys */
-    if (rrset_type == DNS_QTYPE_DNSKEY) {
-        add_dnskey_records(t, section, zone_id, zone_name);
-        /* Also add RRSIG for the DNSKEY RRset */
-        add_rrsig_for_rrset(t, section, zone_name, DNS_QTYPE_DNSKEY, zone_id);
-        return;
-    }
-
-    /* For other record types, add RRSIGs */
-    add_rrsig_for_rrset(t, section, rrset_name, rrset_type, zone_id);
+    return 0;
 }
 
-/*
- * Add NSEC3 for NXDOMAIN response
- */
-void
-dnssec_add_nxdomain_proof(TASK *t, uint32_t zone_id, const char *zone_name,
-                          const char *qname) {
-    /* Skip if DNSSEC not enabled */
-    if (!dnssec_enabled) {
-        return;
-    }
-
-    /* Skip if zone doesn't have DNSSEC enabled */
-    if (!zone_has_dnssec(t, zone_id)) {
-        return;
-    }
-
-    /* Skip if client doesn't want DNSSEC */
-    if (!query_wants_dnssec(t)) {
-        return;
-    }
-
-    /* Add NSEC3 record */
-    add_nsec3_for_nxdomain(t, zone_id, zone_name, qname);
-
-    /* Also add SOA with RRSIG for negative caching */
-    add_rrsig_for_rrset(t, AUTHORITY, zone_name, DNS_QTYPE_SOA, zone_id);
+static int append_wire(TASK *t,datasection_t section,uint32_t zone,const char *name,unsigned int type,const char *encoded,unsigned int ttl) {
+    unsigned char data[8192];char presentation[16424];size_t n,at,i;int len;MYDNS_RR rr;
+    static const char hex[]="0123456789abcdef";
+    RRLIST *list=section==ANSWER?&t->an:section==AUTHORITY?&t->ns:&t->ar;
+    if(!encoded || !(n=strlen(encoded)) || n%4 || n>10920)return 0;
+    len=EVP_DecodeBlock(data,(const unsigned char*)encoded,(int)n);
+    if(len<0)return 0;
+    if(encoded[n-1]=='=')len--;if(n>1 && encoded[n-2]=='=')len--;
+    if(len<=0 || len>(int)sizeof(data))return 0;
+    /* The deployed opaque-record encoder expects RFC 3597 presentation data.
+       Keep that contract instead of confusing binary data with a C string. */
+    at=(size_t)snprintf(presentation,sizeof(presentation),"\\# %d ",len);
+    for(i=0;i<(size_t)len;i++){presentation[at++]=hex[data[i]>>4];presentation[at++]=hex[data[i]&15];}
+    presentation[at]=0;
+    if(duplicate_wire(list,name,type,presentation,at))return 0;
+    memset(&rr,0,sizeof(rr));rr.zone=zone;rr.type=type;rr.class=DNS_CLASS_IN;
+    rr.ttl=ttl;rr._name=(char*)name;rr._data.value=presentation;rr._data.len=(uint16_t)at;
+    rrlist_add(t,section,DNS_RRTYPE_RR,&rr,(char*)name);return 1;
 }
 
-/* vim:set ts=4 sw=4: */
+static int signatures(TASK *t,datasection_t section,const signed_zone *z,const char *owner,const char *answer,unsigned int type) {
+    char query[2048],normalized[256],type_filter[80]="";char *escaped;SQL_RES *res;SQL_ROW row;int count=0;
+    if(!lower_name(normalized,owner,z->origin))return 0;
+    escaped=sql_escstr(sql,normalized);if(!escaped)return 0;
+    if(type)snprintf(type_filter,sizeof(type_filter)," AND rrset_type='%s'",mydns_qtype_str(type));
+    snprintf(query,sizeof(query),"SELECT rrsig_data,LEAST(original_ttl,signature_expiration-UNIX_TIMESTAMP()) FROM dnssec_signatures WHERE zone_id=%u AND rrset_name='%s'%s AND signature_inception<=UNIX_TIMESTAMP() AND signature_expiration>UNIX_TIMESTAMP() LIMIT 20",z->id,escaped,type_filter);
+    RELEASE(escaped);res=sql_query(sql,query,strlen(query));if(!res)return 0;
+    while((row=sql_getrow(res,NULL)))if(row[0] && row[1])count+=append_wire(t,section,z->id,answer,DNS_QTYPE_RRSIG,row[0],(unsigned int)strtoul(row[1],NULL,10));
+    sql_free(res);return count;
+}
+
+static int special_records(TASK *t,datasection_t section,const signed_zone *z,const char *owner,unsigned int type,int with_signature) {
+    char query[2048],normalized[256];char *escaped;SQL_RES *res;SQL_ROW row;int count=0;
+    if(!lower_name(normalized,owner,z->origin))return 0;
+    escaped=sql_escstr(sql,normalized);if(!escaped)return 0;
+    snprintf(query,sizeof(query),"SELECT rdata,LEAST(original_ttl,TIMESTAMPDIFF(SECOND,NOW(),valid_until)) FROM dnssec_wire_records WHERE zone_id=%u AND owner_name='%s' AND rrtype=%u AND valid_until>NOW()",z->id,escaped,type);
+    RELEASE(escaped);res=sql_query(sql,query,strlen(query));if(!res)return 0;
+    while((row=sql_getrow(res,NULL)))if(row[0] && row[1])count+=append_wire(t,section,z->id,normalized,type,row[0],(unsigned int)strtoul(row[1],NULL,10));
+    sql_free(res);
+    if(count && with_signature)signatures(t,section,z,normalized,normalized,type);
+    return count;
+}
+
+/* Canonical DNSSEC name ordering: labels are compared from the root outward. */
+static size_t name_key(const char *name,unsigned char *key) {
+    char copy[256],*labels[128],*p;size_t count=0,len=0,i,n;
+    if(!lower_name(copy,name,NULL))return 0;
+    p=copy;while(*p && count<128){labels[count++]=p;p=strchr(p,'.');if(!p)break;*p++=0;}
+    for(i=count;i>0;i--){n=strlen(labels[i-1]);if(n>63 || len+n+1>255)return 0;memcpy(key+len,labels[i-1],n);len+=n;key[len++]=0;}
+    return len;
+}
+static void to_hex(const unsigned char *in,size_t len,char *out) {
+    static const char h[]="0123456789abcdef";size_t i;
+    for(i=0;i<len;i++){out[i*2]=h[in[i]>>4];out[i*2+1]=h[in[i]&15];}out[len*2]=0;
+}
+static size_t proof_key(const signed_zone *z,const char *name,unsigned char *key) {
+    unsigned char wire[256],digest[SHA_DIGEST_LENGTH],input[SHA_DIGEST_LENGTH+32];
+    char copy[256],*p,*dot;size_t used=0,n,i;unsigned int acc=0,bits=0;size_t out=0;
+    static const char alphabet[]="0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    if(!z->nsec3)return name_key(name,key);
+    if(!lower_name(copy,name,NULL))return 0;
+    p=copy;while(*p){dot=strchr(p,'.');if(!dot)return 0;n=(size_t)(dot-p);if(n>63 || used+n+1>255)return 0;wire[used++]=(unsigned char)n;memcpy(wire+used,p,n);used+=n;p=dot+1;}
+    wire[used++]=0;
+    {SHA_CTX ctx;SHA1_Init(&ctx);SHA1_Update(&ctx,wire,used);SHA1_Update(&ctx,z->salt,z->saltlen);SHA1_Final(digest,&ctx);}
+    for(i=0;i<z->iterations;i++){memcpy(input,digest,SHA_DIGEST_LENGTH);memcpy(input+SHA_DIGEST_LENGTH,z->salt,z->saltlen);SHA1(input,SHA_DIGEST_LENGTH+z->saltlen,digest);}
+    for(i=0;i<SHA_DIGEST_LENGTH;i++){acc=(acc<<8)|digest[i];bits+=8;while(bits>=5){bits-=5;key[out++]=(unsigned char)alphabet[(acc>>bits)&31];}}
+    return out;
+}
+
+/* Lookup a denial record either exactly or immediately before a canonical key. */
+static int proof_owner(const signed_zone *z,const char *name,int exact,char *owner) {
+    unsigned char key[256];char hex[513],query[2048];size_t len=proof_key(z,name,key);SQL_RES *res;SQL_ROW row;unsigned int type=z->nsec3?50:47;int found=0;
+    if(!len)return 0;to_hex(key,len,hex);
+    snprintf(query,sizeof(query),"SELECT owner_name FROM dnssec_wire_records WHERE zone_id=%u AND rrtype=%u AND valid_until>NOW() AND owner_key%sUNHEX('%s') ORDER BY owner_key DESC LIMIT 1",z->id,type,exact?"=":"<=",hex);
+    res=sql_query(sql,query,strlen(query));if(!res)return 0;
+    row=sql_getrow(res,NULL);if(row && row[0]){snprintf(owner,256,"%s",row[0]);found=1;}sql_free(res);
+    if(!found && !exact) {
+        snprintf(query,sizeof(query),"SELECT owner_name FROM dnssec_wire_records WHERE zone_id=%u AND rrtype=%u AND valid_until>NOW() ORDER BY owner_key DESC LIMIT 1",z->id,type);
+        res=sql_query(sql,query,strlen(query));if(!res)return 0;row=sql_getrow(res,NULL);
+        if(row && row[0]){snprintf(owner,256,"%s",row[0]);found=1;}sql_free(res);
+    }
+    return found;
+}
+/* An empty non-terminal exists even though it has no ordinary RRset.  The
+ * legacy resolver reports NXDOMAIN for it; use the verified denial chain to
+ * distinguish that case without consulting uncommitted signing input. */
+static int signed_name_exists(const signed_zone *z,const char *name) {
+    char owner[256],normalized[256],query[2048];char *escaped;SQL_RES *res;int found;
+    if(proof_owner(z,name,1,owner))return 1;
+    if(z->nsec3 || !lower_name(normalized,name,NULL))return 0;
+    escaped=sql_escstr(sql,normalized);if(!escaped)return 0;
+    snprintf(query,sizeof(query),"SELECT 1 FROM dnssec_wire_records WHERE zone_id=%u AND rrtype=47 AND valid_until>NOW() AND RIGHT(owner_name,LENGTH('%s')+1)=CONCAT('.','%s') LIMIT 1",z->id,escaped,escaped);
+    RELEASE(escaped);res=sql_query(sql,query,strlen(query));if(!res)return 0;
+    found=sql_getrow(res,NULL)!=NULL;sql_free(res);return found;
+}
+static void denial(TASK *t,const signed_zone *z,const char *qname,int nonexistent,int wildcard_answer) {
+    char name[256],owner[256],closest[256],next[256]="",wildcard[256];char *p;unsigned int type=z->nsec3?50:47;
+    if(!lower_name(name,qname,NULL))return;
+    if(strlen(name)<strlen(z->origin) || strcasecmp(name+strlen(name)-strlen(z->origin),z->origin) ||
+       (strlen(name)>strlen(z->origin) && name[strlen(name)-strlen(z->origin)-1]!='.'))return;
+    p=name;
+    while(*p) {
+        if(proof_owner(z,p,1,owner)){snprintf(closest,sizeof(closest),"%s",p);break;}
+        snprintf(next,sizeof(next),"%s",p);p=strchr(p,'.');if(!p || !p[1])return;p++;
+    }
+    if(!*p)return;
+    if(z->nsec3)special_records(t,AUTHORITY,z,owner,type,1);
+    if(proof_owner(z,name,0,owner))special_records(t,AUTHORITY,z,owner,type,1);
+    if(z->nsec3 && *next && proof_owner(z,next,0,owner))special_records(t,AUTHORITY,z,owner,type,1);
+    if((nonexistent || (!wildcard_answer && strcmp(name,closest))) && strlen(closest)+2<sizeof(wildcard)) {
+        snprintf(wildcard,sizeof(wildcard),"*.%s",closest);
+        if(proof_owner(z,wildcard,0,owner))special_records(t,AUTHORITY,z,owner,type,1);
+    }
+}
+
+static void sign_section(TASK *t,RRLIST *list,datasection_t section) {
+    RR *r,*last=list->tail;for(r=list->head;r;r=r->next) {
+        signed_zone z;unsigned int type;uint32_t zone;const char *owner;char original[256];int wild=0;
+        if(r->rrtype==DNS_RRTYPE_SOA){MYDNS_SOA *s=r->rr;zone=s->id;type=DNS_QTYPE_SOA;owner=s->origin;}
+        else {MYDNS_RR *rr=r->rr;zone=rr->zone;type=rr->type;owner=MYDNS_RR_NAME(rr);wild=owner && owner[0]=='*';}
+        if(type!=DNS_QTYPE_RRSIG && load_zone(zone,&z) && lower_name(original,owner,z.origin)) {
+            signatures(t,section,&z,original,(char*)r->name,type);
+            if(wild && section==ANSWER)denial(t,&z,(char*)r->name,0,1);
+        }
+        if(r==last)break;
+    }
+}
+
+void dnssec_prepare_response(TASK *t) {
+    signed_zone z;RR *r;uint32_t zone=t->zone;int wants,negative=0;
+    char negative_name[256];snprintf(negative_name,sizeof(negative_name),"%s",t->qname);
+    if(!dnssec_enabled || !sql || !t->hdr.aa)return;
+    /* A CNAME can change t->zone. The SOA accompanying a negative answer is
+       the authoritative zone for that negative proof. */
+    for(r=t->ns.head;r;r=r->next)if(r->rrtype==DNS_RRTYPE_SOA){zone=((MYDNS_SOA*)r->rr)->id;negative=1;break;}
+    for(r=t->an.head;r;r=r->next)if(r->rrtype==DNS_RRTYPE_RR && ((MYDNS_RR*)r->rr)->type==DNS_QTYPE_CNAME) {
+        signed_zone source;MYDNS_RR *rr=r->rr;
+        if(load_zone(rr->zone,&source))lower_name(negative_name,(char*)MYDNS_RR_DATA_VALUE(rr),source.origin);
+    }
+    if(!zone || !load_zone(zone,&z))return;
+    if(t->hdr.rcode==DNS_RCODE_NXDOMAIN && signed_name_exists(&z,negative_name))
+        t->hdr.rcode=DNS_RCODE_NOERROR;
+    wants=t->dnssec_do;
+    if(t->qtype==DNS_QTYPE_RRSIG && signatures(t,ANSWER,&z,t->qname,t->qname,0)) {
+        t->hdr.rcode=DNS_RCODE_NOERROR;rrlist_free(&t->ns);negative=0;
+    }
+    if(t->qtype==DNS_QTYPE_DNSKEY || t->qtype==DNS_QTYPE_NSEC3PARAM || t->qtype==DNS_QTYPE_NSEC || t->qtype==DNS_QTYPE_NSEC3) {
+        if(special_records(t,ANSWER,&z,t->qname,t->qtype,wants)) {
+            t->hdr.rcode=DNS_RCODE_NOERROR;rrlist_free(&t->ns);negative=0;
+        }
+    }
+    if(!wants)return;
+    sign_section(t,&t->an,ANSWER);sign_section(t,&t->ns,AUTHORITY);
+    if(negative || t->an.size==0 || t->hdr.rcode==DNS_RCODE_NXDOMAIN)denial(t,&z,negative_name,t->hdr.rcode==DNS_RCODE_NXDOMAIN,0);
+}
+
+static unsigned int read16(const unsigned char *p) {return ((unsigned int)p[0]<<8)|p[1];}
+static int skip_name(const unsigned char *data,size_t length,size_t *offset) {
+    size_t labels=0;
+    while(*offset<length && labels++<128) {
+        unsigned int n=data[(*offset)++];
+        if(!n)return 1;
+        if((n&0xc0)==0xc0) {
+            if(*offset>=length || (((n&0x3f)<<8)|data[*offset])>=length)return 0;
+            (*offset)++;return 1;
+        }
+        if(n>63 || n>length-*offset)return 0;
+        *offset+=n;
+    }
+    return 0;
+}
+int dnssec_parse_query(TASK *t,const unsigned char *data,size_t length) {
+    size_t offset=12;unsigned int qd,an,ns,ar,i;
+    t->edns_present=0;t->dnssec_do=0;t->edns_udp_size=512;
+    if(length<12)return -1;
+    qd=read16(data+4);an=read16(data+6);ns=read16(data+8);ar=read16(data+10);
+    for(i=0;i<qd;i++){if(!skip_name(data,length,&offset) || length-offset<4)return -1;offset+=4;}
+    for(i=0;i<an+ns+ar;i++) {
+        unsigned int type,rdlen;
+        if(!skip_name(data,length,&offset) || length-offset<10)return -1;
+        type=read16(data+offset);rdlen=read16(data+offset+8);
+        if(rdlen>length-offset-10)return -1;
+        if(i>=an+ns && type==DNS_QTYPE_OPT) {
+            if(t->edns_present || data[offset+5]!=0)return -1;
+            t->edns_present=1;t->dnssec_do=(read16(data+offset+6)&0x8000)!=0;
+            t->edns_udp_size=read16(data+offset+2);
+            if(t->edns_udp_size<512)t->edns_udp_size=512;
+            if(t->edns_udp_size>DNS_MAXPACKETLEN_UDP)t->edns_udp_size=DNS_MAXPACKETLEN_UDP;
+        }
+        offset+=10+rdlen;
+    }
+    return 0;
+}

@@ -2,6 +2,19 @@
 
 All notable changes to the DNS Manager web application and MyDNS server will be documented in this file.
 
+## Fleet preparation — 2026-12-01 (not deployed)
+
+- Preserve the deployed source and keep the frontend and API on host-local databases.
+- Separate DNSSEC signing from the API and replace placeholder signatures with BIND-backed signing, DS generation, and independent publication verification.
+- Coordinate worker ownership through a three-voter TLS/authenticated quorum. Fence stale results at the journal commit and keep workers read-only in SQL.
+- Publish verified results locally with GTID barriers, per-zone locks, monotonic revisions and binary logging disabled.
+- Encrypt private signing material with authenticated encryption and restrict DNSSEC routes to accessible zones.
+- Stop logging authorization-header and session-token fragments.
+- Prepare automatic worker failover without a dependency on .16 or a hypervisor management API.
+- Repair MyDNS signature and denial-record responses against the deployed schema, preserving the existing production DNS/security/transfer changes.
+- Renew signatures through fenced automatic jobs, and expose DS records only after the matching DNSKEY is published.
+- Qualify actual DNS responses before activating the fleet.
+
 ## [Unreleased]
 
 ### Added - 2025-11-26

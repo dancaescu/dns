@@ -135,7 +135,7 @@ router.post("/zone", async (req, res) => {
       return res.status(404).json({ message: "Zone not found" });
     }
 
-    const [result] = await execute(
+    const result = await execute(
       `INSERT INTO dnsmanager_zone_acls (
         soa_id, user_id, account_id, rule_name, rule_type,
         ip_address, cidr_mask, applies_to_query, applies_to_axfr,
@@ -220,7 +220,7 @@ router.post("/global", async (req, res) => {
   }
 
   try {
-    const [result] = await execute(
+    const result = await execute(
       `INSERT INTO dnsmanager_global_acls (
         user_id, account_id, rule_name, rule_type,
         ip_address, cidr_mask, applies_to_query, applies_to_axfr,

@@ -43,6 +43,54 @@ char *mydns_rr_active_types[] = { (char*)"Y", (char*)"N", (char*)"D" };
 /* Make this nonzero to enable debugging within this source file */
 #define	DEBUG_LIB_RR	1
 
+static int
+rr_name_equals(const char *a, const char *b) {
+  if (!a) a = "";
+  if (!b) b = "";
+  return !strcasecmp(a, b);
+}
+
+static int
+rr_list_has_cname(MYDNS_RR *list, const char *name) {
+  for (; list; list = list->next) {
+    if (list->type == DNS_QTYPE_CNAME && rr_name_equals(__MYDNS_RR_NAME(list), name))
+      return 1;
+  }
+  return 0;
+}
+
+static void
+rr_free_single(MYDNS_RR *rr) {
+  if (!rr)
+    return;
+  RELEASE(rr->stamp);
+  RELEASE(__MYDNS_RR_NAME(rr));
+  RELEASE(__MYDNS_RR_DATA_VALUE(rr));
+  RELEASE(rr);
+}
+
+static void
+rr_prune_non_cname_for_name(MYDNS_RR **list, const char *name) {
+  MYDNS_RR *prev = NULL, *cur = NULL;
+
+  if (!list || !*list)
+    return;
+
+  for (cur = *list; cur; ) {
+    MYDNS_RR *next = cur->next;
+    if (rr_name_equals(__MYDNS_RR_NAME(cur), name) && cur->type != DNS_QTYPE_CNAME) {
+      if (prev)
+	prev->next = next;
+      else
+	*list = next;
+      rr_free_single(cur);
+    } else {
+      prev = cur;
+    }
+    cur = next;
+  }
+}
+
 static void
 mydns_cf_copy_name(char *dst, size_t dstlen, const char *src) {
   size_t len;
@@ -631,8 +679,10 @@ mydns_rr_build(uint32_t id,
 	       char *active,
 #if USE_PGSQL
 	       timestamp *stamp,
-#else
+#elif USE_MYSQL
 	       MYSQL_TIME *stamp,
+#else
+	       void *stamp,
 #endif
 	       uint32_t serial,
 	       char *name,
@@ -1170,7 +1220,7 @@ mydns_rr_prepare_query(uint32_t zone, dns_qtype_t type, const char *name, const 
 #else
 			     "zone=%u%s"
 #endif
-			     " AND deleted_at IS NULL"
+			     " AND (deleted_at IS NULL OR deleted_at='0000-00-00 00:00:00' OR deleted_at='0000-00-00')"
 			     "%s%s"
 			     "%s%s%s"
 			     "%s%s"
@@ -1208,7 +1258,7 @@ mydns_rr_prepare_query(uint32_t zone, dns_qtype_t type, const char *name, const 
   return (query);
 }
 			 
-static int __mydns_rr_do_load(SQL *sqlConn, MYDNS_RR **rptr, const char *query, const char *origin) {
+static int __mydns_rr_do_load(SQL *sqlConn, MYDNS_RR **rptr, char *query, const char *origin) {
   MYDNS_RR	*first = NULL, *last = NULL;
   char		*cp;
   SQL_RES	*res;
@@ -1276,10 +1326,13 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
   char		origin_clause[DNS_MAXNAMELEN * 2];
   char		type_clause[64];
   char		normalized_origin[DNS_MAXNAMELEN + 1];
+  char         apex_zone[DNS_MAXNAMELEN + 1];
   const char	*type_name = NULL;
   char		*query = NULL;
   size_t	querylen;
   MYDNS_RR	*tail;
+  int           have_apex_ns = 0;
+  uint32_t      default_zone_id = 0;
 
   if (!mydns_cf_enabled || !mydns_cf_rr_table_name || !mydns_cf_soa_table_name)
     return;
@@ -1296,6 +1349,10 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
 
   if (!zone && !normalized_origin[0])
     return;
+
+  apex_zone[0] = '\0';
+  if (normalized_origin[0])
+    strncpy(apex_zone, normalized_origin, sizeof(apex_zone) - 1);
 
   if (type != DNS_QTYPE_ANY) {
     type_name = mydns_rr_type_to_string(type);
@@ -1337,6 +1394,11 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
   if (!res)
     return;
 
+  /* Detect existing apex NS before adding defaults */
+  for (tail = (rptr ? *rptr : NULL); tail; tail = tail->next) {
+    if (tail->type == DNS_QTYPE_NS && (!__MYDNS_RR_NAME(tail) || !*__MYDNS_RR_NAME(tail)))
+      have_apex_ns = 1;
+  }
   tail = *rptr;
   while (tail && tail->next)
     tail = tail->next;
@@ -1358,16 +1420,27 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
     if (!row_zone || !*row_zone)
       continue;
 
-    if (!zone && normalized_origin[0] && !mydns_cf_name_equals(origin, row_zone))
+    row_type = mydns_rr_get_type(row[2]);
+    if (!row_type)
+      continue;
+
+    if (!apex_zone[0])
+      strncpy(apex_zone, row_zone, sizeof(apex_zone) - 1);
+
+    if (normalized_origin[0] && !mydns_cf_name_equals(origin, row_zone))
       continue;
 
     mydns_cf_relative_name(relative_name, sizeof(relative_name), row[3], row_zone);
 
-    if (!mydns_cf_rr_name_matches(name, relative_name))
+    /* Drop apex CNAMEs (invalid) */
+    if (row_type == DNS_QTYPE_CNAME && !relative_name[0])
       continue;
 
-    row_type = mydns_rr_get_type(row[2]);
-    if (!row_type)
+    /* Enforce CNAME exclusivity: skip non-CNAME if a CNAME already exists for this name */
+    if (row_type != DNS_QTYPE_CNAME && rr_list_has_cname((rptr ? *rptr : NULL), relative_name))
+      continue;
+
+    if (!mydns_cf_rr_name_matches(name, relative_name))
       continue;
 
     ttl = atou(row[5]);
@@ -1426,6 +1499,24 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
     if (!newrr)
       continue;
 
+    /* If we are adding a CNAME, drop any other records for that name */
+    if (row_type == DNS_QTYPE_CNAME) {
+      if (rr_list_has_cname((rptr ? *rptr : NULL), relative_name)) {
+	mydns_rr_free(newrr);
+	continue;
+      }
+      rr_prune_non_cname_for_name(rptr, relative_name);
+      /* Recompute tail after pruning */
+      tail = (rptr ? *rptr : NULL);
+      while (tail && tail->next)
+	tail = tail->next;
+    }
+
+    if (row_type == DNS_QTYPE_NS && !relative_name[0])
+      have_apex_ns = 1;
+    if (!default_zone_id)
+      default_zone_id = atou(row[1]);
+
     if (!*rptr)
       *rptr = newrr;
     else
@@ -1434,6 +1525,37 @@ mydns_rr_append_cloudflare(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
   }
 
   sql_free(res);
+
+  /* If the zone had no apex NS in Cloudflare data, synthesize defaults */
+  if (!have_apex_ns && mydns_cf_default_ns_count > 0 && apex_zone[0]) {
+    int i;
+    for (i = 0; i < mydns_cf_default_ns_count; i++) {
+      const char *nsval = mydns_cf_default_ns_list[i];
+      MYDNS_RR *nsrr;
+      if (!nsval || !*nsval)
+        continue;
+      nsrr = mydns_rr_build(0,
+			    default_zone_id,
+			    DNS_QTYPE_NS,
+			    DNS_CLASS_IN,
+			    0,
+			    DNS_DEFAULT_TTL,
+			    mydns_rr_active_types[0],
+			    NULL,
+			    0,
+			    "",
+			    (char*)nsval,
+			    strlen(nsval),
+			    apex_zone);
+      if (!nsrr)
+	continue;
+      if (!*rptr)
+	*rptr = nsrr;
+      else
+	tail->next = nsrr;
+      tail = nsrr;
+    }
+  }
 }
 
 static int
@@ -1481,8 +1603,10 @@ __mydns_rr_load(SQL *sqlConn, MYDNS_RR **rptr, uint32_t zone,
 
   res = __mydns_rr_do_load(sqlConn, rptr, query, origin);
 
-  if (res == 0)
-    mydns_rr_append_cloudflare(sqlConn, rptr, zone, type, name, origin, active, filter);
+  if (res == 0) {
+    /* Always use the global sql pointer for Cloudflare queries */
+    mydns_rr_append_cloudflare(sql, rptr, zone, type, name, origin, active, filter);
+  }
 
   return res;
 }

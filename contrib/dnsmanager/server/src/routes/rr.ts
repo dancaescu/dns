@@ -3,10 +3,10 @@ import { z } from "zod";
 import { authenticate } from "../middleware.js";
 import { query, execute } from "../db.js";
 import { logAction } from "../auth.js";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 
-const execAsync = promisify(exec);
+const execAsync = promisify(execFile);
 const router = Router();
 
 /**
@@ -14,7 +14,7 @@ const router = Router();
  */
 async function triggerNotify(origin: string): Promise<void> {
   try {
-    const { stdout, stderr } = await execAsync(`mydnsnotify ${origin}`, { timeout: 10000 });
+    const { stdout, stderr } = await execAsync("mydnsnotify", ["--conf=/etc/multitel/dnsmanager-notify.conf", origin], { timeout: 10000 });
     console.log(`NOTIFY triggered for ${origin}: ${stdout.trim()}`);
   } catch (error: any) {
     // Log but don't fail the operation

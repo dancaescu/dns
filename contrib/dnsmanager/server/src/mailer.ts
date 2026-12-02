@@ -43,7 +43,7 @@ async function getMailConfig(): Promise<MailConfig> {
 
   // Fall back to /etc/mydns/mail.ini
   try {
-    const iniPath = "/etc/mydns/mail.ini";
+    const iniPath = process.env.DNSMANAGER_MAIL_CONFIG || "/etc/mydns/mail.ini";
     const content = await fs.readFile(iniPath, "utf-8");
     const config: any = {};
 

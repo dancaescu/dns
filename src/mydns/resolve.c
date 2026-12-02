@@ -21,7 +21,7 @@
 #include "named.h"
 
 /* Make this nonzero to enable debugging for this source file */
-#define	DEBUG_RESOLVE	1
+#define	DEBUG_RESOLVE	0
 
 #if DEBUG_ENABLED
 /* Strings describing the datasections */
@@ -52,7 +52,7 @@ resolve_soa(TASK *t, datasection_t section, char *fqdn, int level) {
 	  /* Force UDP for upstream forwarding regardless of client protocol */
 	  int original_protocol = t->protocol;
 	  t->protocol = SOCK_DGRAM;
-	  Warnx(_("DEBUG resolve_soa: Forcing UDP for recursive forwarding (original protocol=%d)"), original_protocol);
+	  /* Warnx(_("DEBUG resolve_soa: Forcing UDP for recursive forwarding (original protocol=%d)"), original_protocol); */
 	  return recursive_fwd(t);
 	}
       return dnserror(t, DNS_RCODE_REFUSED, ERR_ZONE_NOT_FOUND);
@@ -91,11 +91,11 @@ resolve_soa(TASK *t, datasection_t section, char *fqdn, int level) {
 
   /* No SOA found - try recursive resolution if enabled */
   if (section == ANSWER && t->hdr.rd) {
-    Warnx(_("DEBUG resolve_soa: No SOA for %s, section=ANSWER, rd=%d, forward_recursive=%d, DnsCache=%p"),
-          fqdn, t->hdr.rd, forward_recursive, DnsCache);
+    /* Warnx(_("DEBUG resolve_soa: No SOA for %s, section=ANSWER, rd=%d, forward_recursive=%d, DnsCache=%p"),
+          fqdn, t->hdr.rd, forward_recursive, DnsCache); */
     /* Traditional recursive forwarding (master servers with 'recursive' config) */
     if (forward_recursive) {
-      Warnx(_("DEBUG resolve_soa: Calling recursive_fwd() for %s"), fqdn);
+      /* Warnx(_("DEBUG resolve_soa: Calling recursive_fwd() for %s"), fqdn); */
 #if DEBUG_ENABLED && DEBUG_RESOLVE
       DebugX("resolve", 1, _("%s: No SOA found for %s, trying recursive_fwd"), desctask(t), fqdn);
 #endif
@@ -103,12 +103,12 @@ resolve_soa(TASK *t, datasection_t section, char *fqdn, int level) {
       /* TCP responses will be handled if upstream returns truncated response */
       int original_protocol = t->protocol;
       t->protocol = SOCK_DGRAM;
-      Warnx(_("DEBUG resolve: Forcing UDP for recursive forwarding (original protocol=%d)"), original_protocol);
+      /* Warnx(_("DEBUG resolve: Forcing UDP for recursive forwarding (original protocol=%d)"), original_protocol); */
       return recursive_fwd(t);
     }
     /* DNS cache forwarding (MySQL-free slave servers with 'dns-cache-enabled') */
     else if (DnsCache) {
-      Warnx(_("DEBUG resolve_soa: Calling dnscache_fwd() for %s"), fqdn);
+      /* Warnx(_("DEBUG resolve_soa: Calling dnscache_fwd() for %s"), fqdn); */
 #if DEBUG_ENABLED && DEBUG_RESOLVE
       DebugX("resolve", 1, _("%s: No SOA found for %s, trying DNS cache"), desctask(t), fqdn);
 #endif
@@ -116,8 +116,8 @@ resolve_soa(TASK *t, datasection_t section, char *fqdn, int level) {
     }
   }
 
-  Warnx(_("DEBUG resolve_soa: Returning REFUSED for %s (section=%d, rd=%d, forward_recursive=%d)"),
-        fqdn, section, t->hdr.rd, forward_recursive);
+  /* Warnx(_("DEBUG resolve_soa: Returning REFUSED for %s (section=%d, rd=%d, forward_recursive=%d)"),
+        fqdn, section, t->hdr.rd, forward_recursive); */
   return (section == ANSWER ? dnserror(t, DNS_RCODE_REFUSED, ERR_ZONE_NOT_FOUND) : TASK_EXECUTED);
 }
 /*--- resolve_soa() -----------------------------------------------------------------------------*/
@@ -137,10 +137,7 @@ cname_recurse(TASK *t, datasection_t section, dns_qtype_t qtype,
     return (1);
 
   /* Add the CNAME record to the answer section */
-  if (section == ANSWER && level)
-    rrlist_add(t, ADDITIONAL, DNS_RRTYPE_RR, (void *)cname, fqdn);
-  else
-    rrlist_add(t, section, DNS_RRTYPE_RR, (void *)cname, fqdn);
+  rrlist_add(t, section, DNS_RRTYPE_RR, (void *)cname, fqdn);
   t->sort_level++;
 
   /* If the request was for CNAME records, this is the answer; we are done. */
@@ -500,6 +497,7 @@ resolve(TASK *t, datasection_t section, dns_qtype_t qtype, char *fqdn, int level
   char			*name = NULL;
   register MYDNS_SOA	*soa = NULL;
   taskexec_t		rv = TASK_COMPLETED;
+  int previous_name_ok, resolved_name_ok, answer_count;
 
 #if DEBUG_ENABLED && DEBUG_RESOLVE
   DebugX("resolve", 1, _("%s: resolve(%s, %s, \"%s\", %d)"),
@@ -541,6 +539,60 @@ resolve(TASK *t, datasection_t section, dns_qtype_t qtype, char *fqdn, int level
           !soa, soa ? soa->recursive : 0);
     RELEASE(name);
     if ((section == ANSWER) && !level) {
+      /* Check if this query is for an authoritative forward zone (bypasses ACL) */
+      const char *auth_mode = conf_get(&Conf, "authoritative-mode", NULL);
+      int mode_forward = !(auth_mode && strcasecmp(auth_mode, "memzone") == 0);
+
+      if (mode_forward) {
+        int master_port = 53;
+        const char *master_ip = find_zone_master(fqdn, &master_port, NULL, 0, NULL, NULL);
+        if (master_ip) {
+          Warnx(_("Authoritative forward: %s -> %s:%d (ACL bypassed)"), fqdn, master_ip, master_port);
+          /* Force recursion even if the client did not request it */
+          t->hdr.rd = 1;
+          /* Force UDP for upstream forwarding regardless of client protocol */
+          int original_protocol = t->protocol;
+          t->protocol = SOCK_DGRAM;
+
+          /* Set zone-master forwarding fields */
+          t->zone_master_forward = 1;
+          strncpy(t->zone_master_ip, master_ip, sizeof(t->zone_master_ip) - 1);
+          t->zone_master_ip[sizeof(t->zone_master_ip) - 1] = '\0';
+          t->zone_master_port = master_port;
+
+          Warnx(_("DEBUG resolve: Forwarding to zone master %s:%d for %s (client protocol=%d)"),
+                master_ip, master_port, fqdn, original_protocol);
+          return recursive_fwd(t);
+        } else {
+          Warnx(_("DEBUG resolve: find_zone_master(%s) returned NULL"), fqdn);
+        }
+      } else {
+        Warnx(_("DEBUG resolve: authoritative-mode=memzone, skipping forward for %s"), fqdn);
+        /* If memzone contains the zone, return authoritative empty reply with SOA (no SERVFAIL/timeout) */
+        zone_entry_t *mz = Memzone ? memzone_find_zone_by_name(Memzone, fqdn) : NULL;
+        if (mz && mz->soa) {
+          Warnx(_("DEBUG resolve: zone %s found in memzone; returning authoritative empty response with SOA"), fqdn);
+          t->hdr.rcode = DNS_RCODE_NOERROR;
+          t->reason = ERR_NONE;
+          /* Add SOA from memzone to authority */
+          rrlist_add(t, AUTHORITY, DNS_RRTYPE_SOA, (void *)mz->soa, mz->soa->origin);
+          t->sort_level++;
+          t->hdr.aa = 1;
+          return TASK_EXECUTED;
+        }
+        return dnserror(t, DNS_RCODE_SERVFAIL, ERR_ZONE_NOT_FOUND);
+      }
+
+      /* If recursive forwarding is available, force it for missing/recursive zones */
+      if (forward_recursive) {
+        int original_protocol = t->protocol;
+        t->protocol = SOCK_DGRAM;
+        t->hdr.rd = 1; /* ensure recursion for this task */
+        Warnx(_("DEBUG resolve: forcing recursive_fwd() for %s (no SOA), original protocol=%d"),
+              fqdn, original_protocol);
+        return recursive_fwd(t);
+      }
+
       Warnx(_("DEBUG resolve: section==ANSWER && !level, checking recursive options"));
       Warnx(_("DEBUG resolve: DnsCache=%p, forward_recursive=%d, t->hdr.rd=%d"),
             DnsCache, forward_recursive, t->hdr.rd);
@@ -672,7 +724,12 @@ resolve(TASK *t, datasection_t section, dns_qtype_t qtype, char *fqdn, int level
   /*
   ** Look for the full label first as an exact match in the current zone.
   */
+  previous_name_ok = t->name_ok;
+  t->name_ok = 0;
+  answer_count = t->an.size;
   rv = resolve_label(t, section, qtype, fqdn, soa, name, level);
+  resolved_name_ok = t->name_ok;
+  t->name_ok |= previous_name_ok;
 
 #if DEBUG_ENABLED && DEBUG_RESOLVE
   DebugX("resolve", 1, _("%s: resolve(%s) -> trying `%s', %s"), desctask(t), fqdn, name, task_exec_name(rv));
@@ -681,8 +738,10 @@ resolve(TASK *t, datasection_t section, dns_qtype_t qtype, char *fqdn, int level
   RELEASE(name);
 
   /* If we got this far and there are NO records, set result and send the SOA */
-  if (!level && !t->an.size && !t->ns.size && !t->ar.size) {
-    if (t->name_ok) {
+  /* A CNAME does not make its missing target exist. Preserve the target's
+     negative result and SOA when unwinding the CNAME chain. */
+  if (section == ANSWER && t->an.size == answer_count && !t->ns.size) {
+    if (resolved_name_ok) {
       t->hdr.rcode = DNS_RCODE_NOERROR;
       t->reason = ERR_NONE;
     } else {

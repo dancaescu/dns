@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "nodeId": "<inventory-id>",
+  "endpoints": [
+    "https://169.197.174.17:2379",
+    "https://164.90.130.155:2379",
+    "https://138.197.135.65:2379"
+  ],
+  "namespace": "/multitel/nsadmin/dnssec/v1/",
+  "leaseSeconds": 30,
+  "caFile": "/etc/multitel/nsadmin-coordination/ca.crt",
+  "certFile": "/etc/multitel/nsadmin-coordination/<role>.crt",
+  "keyFile": "/etc/multitel/nsadmin-coordination/<role>.key",
+  "authFile": "/etc/multitel/nsadmin-coordination/<role>-auth.json"
+}

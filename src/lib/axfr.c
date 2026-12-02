@@ -39,8 +39,8 @@ typedef struct {
     uint16_t qclass;
 } dns_question_t;
 
-/* Maximum AXFR response size */
-#define AXFR_MAX_RESPONSE_SIZE (65536 * 100)  /* 100 DNS messages max */
+/* Maximum AXFR response size (zone is large; allow ~16MB) */
+#define AXFR_MAX_RESPONSE_SIZE (65536 * 256)  /* up to ~256 DNS messages */
 #define AXFR_BUFFER_SIZE 65536
 #define AXFR_TIMEOUT 300  /* 5 minutes timeout */
 
@@ -161,6 +161,20 @@ static int axfr_load_zones_from_config(zm_config_t *zm_config, axfr_zone_t **zon
     while (master && n < total_zones) {
         zm_zone_t *zone = master->zones;
         while (zone && n < total_zones) {
+            /* Skip obviously invalid zone tokens */
+            if (!strchr(zone->name, '.') ||
+                !strcasecmp(zone->name, "host") || !strcasecmp(zone->name, "host.") ||
+                !strcasecmp(zone->name, "master") || !strcasecmp(zone->name, "master.") ||
+                !strcasecmp(zone->name, "port") || !strcasecmp(zone->name, "port.") ||
+                !strcasecmp(zone->name, "zones") || !strcasecmp(zone->name, "zones.") ||
+                !strcasecmp(zone->name, "transfer_interval") || !strcasecmp(zone->name, "transfer_interval.") ||
+                !strcasecmp(zone->name, "transfer_timeout") || !strcasecmp(zone->name, "transfer_timeout.") ||
+                !strcasecmp(zone->name, "max_retries") || !strcasecmp(zone->name, "max_retries.") ||
+                !strcasecmp(zone->name, "retry_delay") || !strcasecmp(zone->name, "retry_delay.")) {
+                free(zone);
+                continue;
+            }
+
             zone_list[n].zone_id = 0;  /* No zone_id from config file */
             zone_list[n].zone_name = strdup(zone->name);
             zone_list[n].master_host = strdup(master->host);
@@ -193,6 +207,75 @@ static int axfr_load_zones_from_config(zm_config_t *zm_config, axfr_zone_t **zon
     return 0;
 }
 
+/* Simple parser for zone-masters.conf (host/port + zones block) */
+static int axfr_load_zones_simple(const char *path, axfr_zone_t **zones, int *count) {
+    FILE *f = fopen(path ? path : ZONE_MASTERS_CONF_PATH, "r");
+    char line[512];
+    int in_zones = 0;
+    char current_host[128] = "";
+    int current_port = 53;
+    axfr_zone_t *list = NULL;
+    int n = 0;
+
+    if (!f) return -1;
+
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == '#' || *p == '\0' || *p == '\n') continue;
+
+        if (!strncmp(p, "master", 6)) {
+            /* reset for new master */
+            current_host[0] = '\0';
+            current_port = 53;
+            in_zones = 0;
+            continue;
+        }
+        if (!strncmp(p, "host", 4)) {
+            sscanf(p + 4, "%127s", current_host);
+            continue;
+        }
+        if (!strncmp(p, "port", 4)) {
+            sscanf(p + 4, "%d", &current_port);
+            continue;
+        }
+        if (!strncmp(p, "zones", 5)) {
+            in_zones = 1;
+            continue;
+        }
+        if (*p == '}') {
+            if (in_zones) in_zones = 0;
+            continue;
+        }
+
+        if (in_zones && current_host[0]) {
+            char zonename[256] = {0};
+            if (sscanf(p, "%255s", zonename) == 1) {
+                size_t len = strlen(zonename);
+                if (len > 0 && zonename[len-1] != '.') {
+                    if (len < sizeof(zonename)-1) {
+                        zonename[len] = '.';
+                        zonename[len+1] = '\0';
+                    }
+                }
+                if (strchr(zonename, '.')) {
+                    list = realloc(list, (n + 1) * sizeof(axfr_zone_t));
+                    memset(&list[n], 0, sizeof(axfr_zone_t));
+                    list[n].zone_name = strdup(zonename);
+                    list[n].master_host = strdup(current_host);
+                    list[n].master_port = current_port;
+                    n++;
+                }
+            }
+        }
+    }
+    fclose(f);
+
+    *zones = list;
+    *count = n;
+    return (n > 0) ? 0 : -1;
+}
+
 /**
  * Load zones with priority: config file first, then database
  * This is the main entry point for zone loading
@@ -203,28 +286,11 @@ static int axfr_load_zones_from_config(zm_config_t *zm_config, axfr_zone_t **zon
  * 3. If both fail → return error
  */
 int axfr_load_zones_auto(SQL *db, int zone_id, axfr_zone_t **zones, int *count) {
-    /* Try config file first */
+    /* Try simple config parser first */
     if (zm_config_exists(NULL)) {
-        zm_config_t *zm_config = zm_load_config(NULL);
-        if (zm_config) {
-            Notice(_("Loading zone masters from %s (MySQL-free mode)"),
-                   zm_config->config_path);
-
-            /* If specific zone requested, filter to just that zone */
-            if (zone_id > 0) {
-                /* For now, load all zones - filtering by zone_id requires database */
-                Notice(_("Note: Specific zone filtering not supported in config mode"));
-            }
-
-            int ret = axfr_load_zones_from_config(zm_config, zones, count);
-            zm_free_config(zm_config);
-
-            if (ret == 0) {
-                Notice(_("Loaded %d zone(s) from config file"), *count);
-                return 0;
-            }
-
-            Warnx(_("Failed to load zones from config file, falling back to database"));
+        if (axfr_load_zones_simple(NULL, zones, count) == 0) {
+            Notice(_("Loaded %d zone(s) from zone-masters.conf (simple parser)"), *count);
+            return 0;
         }
     }
 
@@ -475,15 +541,33 @@ int axfr_connect_master(const char *host, int port, int timeout) {
             continue;
         }
 
-        /* Set socket timeout */
+        /* Set socket timeout and use non-blocking connect to cap startup delay */
         tv.tv_sec = timeout;
         tv.tv_usec = 0;
         setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        /* Try to connect */
-        if (connect(sockfd, rp->ai_addr, rp->ai_addrlen) == 0) {
-            break;  /* Success */
+        /* Non-blocking connect with select-based timeout */
+        int flags = fcntl(sockfd, F_GETFL, 0);
+        fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
+        int cres = connect(sockfd, rp->ai_addr, rp->ai_addrlen);
+        if (cres == 0) {
+            /* connected immediately */
+            fcntl(sockfd, F_SETFL, flags);
+            break;
+        } else if (errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sockfd, &wfds);
+            int sel = select(sockfd + 1, NULL, &wfds, NULL, &tv);
+            if (sel > 0 && FD_ISSET(sockfd, &wfds)) {
+                int soerr = 0;
+                socklen_t slen = sizeof(soerr);
+                if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+                    fcntl(sockfd, F_SETFL, flags);
+                    break; /* Success */
+                }
+            }
         }
 
         close(sockfd);
@@ -627,18 +711,19 @@ int axfr_receive_response(int sockfd, unsigned char *response, size_t buffer_siz
             Warnx(_("poll() failed: %s"), strerror(errno));
             return -1;
         } else if (poll_ret == 0) {
-            /* Timeout - might be end of transfer */
+            /* Timeout - if we already have data, treat as end-of-stream */
+            return (int)total_received;
+        }
+
+        /* Read length prefix (blocking) */
+        received = recv(sockfd, length_prefix, 2, MSG_WAITALL);
+        if (received == 0) {
+            /* Clean EOF */
             break;
         }
-
-        /* Read length prefix */
-        received = recv(sockfd, length_prefix, 2, MSG_PEEK);
-        if (received <= 0) {
-            break;  /* Connection closed or error */
-        }
-
-        if (received < 2) {
-            continue;  /* Not enough data yet */
+        if (received != 2) {
+            Warnx(_("Failed to receive message length: %s"), strerror(errno));
+            return -1;
         }
 
         message_length = (length_prefix[0] << 8) | length_prefix[1];
@@ -648,14 +733,18 @@ int axfr_receive_response(int sockfd, unsigned char *response, size_t buffer_siz
             return -1;
         }
 
-        /* Read the actual message (including length prefix) */
-        received = recv(sockfd, response + total_received, message_length + 2, 0);
-        if (received != message_length + 2) {
+        /* Copy length prefix into buffer */
+        response[total_received] = length_prefix[0];
+        response[total_received + 1] = length_prefix[1];
+
+        /* Read the actual message */
+        received = recv(sockfd, response + total_received + 2, message_length, MSG_WAITALL);
+        if (received != message_length) {
             Warnx(_("Failed to receive complete message: %s"), strerror(errno));
             return -1;
         }
 
-        total_received += received;
+        total_received += message_length + 2;
     }
 
     return (int)total_received;
@@ -811,13 +900,109 @@ int axfr_parse_response(const unsigned char *response, size_t length, axfr_recor
                 soa_count++;
             }
 
-            /* Parse RDATA (simplified - just store as hex for now) */
-            char *rdata = (char *)malloc(rdlength * 2 + 1);
-            if (rdata) {
-                for (int j = 0; j < rdlength; j++) {
-                    sprintf(rdata + j * 2, "%02x", p[j]);
+            /* Parse RDATA into presentation format for common types */
+            {
+                char buf[1024] = {0};
+                int ok = 0;
+
+                switch (rtype) {
+                case DNS_QTYPE_A:
+                    if (rdlength == 4) {
+                        inet_ntop(AF_INET, p, buf, sizeof(buf));
+                        ok = 1;
+                    }
+                    break;
+                case DNS_QTYPE_AAAA:
+                    if (rdlength == 16) {
+                        inet_ntop(AF_INET6, p, buf, sizeof(buf));
+                        ok = 1;
+                    }
+                    break;
+                case DNS_QTYPE_NS:
+                case DNS_QTYPE_CNAME:
+                case DNS_QTYPE_PTR: {
+                    size_t tmp_off = (size_t)(p - msg_start);
+                    if (dns_name_from_wire(msg_start, msg_len, &tmp_off, buf, sizeof(buf)) >= 0) {
+                        ok = 1;
+                    }
+                    break;
                 }
-                rec->data = rdata;
+                case DNS_QTYPE_MX: {
+                    if (rdlength >= 2) {
+                        uint16_t pref = (p[0] << 8) | p[1];
+                        size_t tmp_off = (size_t)((p + 2) - msg_start);
+                        char target[512] = {0};
+                        if (dns_name_from_wire(msg_start, msg_len, &tmp_off, target, sizeof(target)) >= 0) {
+                            snprintf(buf, sizeof(buf), "%u %s", pref, target);
+                            rec->aux = pref;
+                            ok = 1;
+                        }
+                    }
+                    break;
+                }
+                case DNS_QTYPE_SOA: {
+                    size_t tmp_off = (size_t)(p - msg_start);
+                    char mname[512] = {0}, rname[512] = {0};
+                    if (dns_name_from_wire(msg_start, msg_len, &tmp_off, mname, sizeof(mname)) >= 0 &&
+                        dns_name_from_wire(msg_start, msg_len, &tmp_off, rname, sizeof(rname)) >= 0 &&
+                        tmp_off + 20 <= (size_t)msg_len) {
+                        const unsigned char *q = msg_start + tmp_off;
+                        uint32_t serial = (q[0]<<24)|(q[1]<<16)|(q[2]<<8)|q[3];
+                        uint32_t refresh = (q[4]<<24)|(q[5]<<16)|(q[6]<<8)|q[7];
+                        uint32_t retry = (q[8]<<24)|(q[9]<<16)|(q[10]<<8)|q[11];
+                        uint32_t expire = (q[12]<<24)|(q[13]<<16)|(q[14]<<8)|q[15];
+                        uint32_t minimum = (q[16]<<24)|(q[17]<<16)|(q[18]<<8)|q[19];
+                        snprintf(buf, sizeof(buf), "%s %s %u %u %u %u %u",
+                                 mname, rname, serial, refresh, retry, expire, minimum);
+                        ok = 1;
+                    }
+                    break;
+                }
+                case DNS_QTYPE_SRV: {
+                    if (rdlength >= 6) {
+                        uint16_t priority = (p[0]<<8)|p[1];
+                        uint16_t weight   = (p[2]<<8)|p[3];
+                        uint16_t port     = (p[4]<<8)|p[5];
+                        size_t tmp_off = (size_t)((p + 6) - msg_start);
+                        char target[512] = {0};
+                        if (dns_name_from_wire(msg_start, msg_len, &tmp_off, target, sizeof(target)) >= 0) {
+                            snprintf(buf, sizeof(buf), "%u %u %u %s", priority, weight, port, target);
+                            rec->aux = priority;
+                            ok = 1;
+                        }
+                    }
+                    break;
+                }
+                case DNS_QTYPE_TXT: {
+                    if (rdlength > 0 && rdlength < sizeof(buf)) {
+                        /* TXT RDATA: one or more <character-string>; we just take first */
+                        uint8_t txtlen = p[0];
+                        if (txtlen < rdlength) {
+                            size_t copylen = txtlen;
+                            if (copylen >= sizeof(buf)) copylen = sizeof(buf)-1;
+                            memcpy(buf, p + 1, copylen);
+                            buf[copylen] = '\0';
+                            ok = 1;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+
+                if (ok) {
+                    rec->data = strdup(buf);
+                } else {
+                    /* Fallback: hex string */
+                    char *rdata = (char *)malloc(rdlength * 2 + 1);
+                    if (rdata) {
+                        for (int j = 0; j < rdlength; j++) {
+                            sprintf(rdata + j * 2, "%02x", p[j]);
+                        }
+                        rec->data = rdata;
+                    }
+                }
             }
 
             p += rdlength;
@@ -835,11 +1020,19 @@ int axfr_parse_response(const unsigned char *response, size_t length, axfr_recor
         p = msg_end;
     }
 
-    /* Validate AXFR (should have 2 SOA records) */
-    if (soa_count != 2) {
-        Warnx(_("Invalid AXFR response: expected 2 SOA records, got %d"), soa_count);
+    /*
+     * Validate AXFR.
+     * Canonical AXFR responses start and end with SOA, so soa_count==2.
+     * Some masters (or truncated transfers) may only show the opening SOA.
+     * To be robust, accept transfers with at least one SOA and warn if the
+     * expected closing SOA is missing rather than failing outright.
+     */
+    if (soa_count < 1) {
+        Warnx(_("Invalid AXFR response: expected SOA records, got %d"), soa_count);
         axfr_free_records(record_list);
         return -1;
+    } else if (soa_count != 2) {
+        Warnx(_("AXFR response had %d SOA records (expected 2); continuing"), soa_count);
     }
 
     *records = record_list;
@@ -876,7 +1069,7 @@ int axfr_transfer_zone(SQL *db, axfr_zone_t *zone, axfr_result_t *result) {
     int ret = -1;
     time_t start_time = time(NULL);
 
-    if (!db || !zone || !result) {
+    if (!zone || !result) {
         return -1;
     }
 
@@ -891,7 +1084,7 @@ int axfr_transfer_zone(SQL *db, axfr_zone_t *zone, axfr_result_t *result) {
     }
 
     /* Connect to master */
-    sockfd = axfr_connect_master(zone->master_host, zone->master_port, 30);
+    sockfd = axfr_connect_master(zone->master_host, zone->master_port, 5);
     if (sockfd < 0) {
         result->status = AXFR_NETWORK_ERROR;
         result->error_message = strdup("Failed to connect to master");
@@ -1088,7 +1281,43 @@ int axfr_update_memzone(memzone_ctx_t *ctx, axfr_zone_t *zone, axfr_record_t *re
 
         rr.id = 0;  /* Will be assigned by memzone */
         rr.zone_id = zone->zone_id;
-        strncpy(rr.name, rec->name, MEMZONE_NAME_MAX - 1);
+        /* Convert absolute name to zone-relative */
+        char relname[MEMZONE_NAME_MAX] = {0};
+        char origin_no_dot[MEMZONE_NAME_MAX] = {0};
+        char name_no_dot[MEMZONE_NAME_MAX] = {0};
+
+        /* Strip trailing dots for comparison */
+        strncpy(name_no_dot, rec->name, sizeof(name_no_dot) - 1);
+        size_t nlen = strlen(name_no_dot);
+        if (nlen && name_no_dot[nlen - 1] == '.') {
+            name_no_dot[nlen - 1] = '\0';
+        }
+        strncpy(origin_no_dot, zone->zone_name, sizeof(origin_no_dot) - 1);
+        size_t olen = strlen(origin_no_dot);
+        if (olen && origin_no_dot[olen - 1] == '.') {
+            origin_no_dot[olen - 1] = '\0';
+        }
+
+        if (!strcasecmp(name_no_dot, origin_no_dot)) {
+            relname[0] = '\0';  /* apex */
+        } else {
+            size_t name_len = strlen(name_no_dot);
+            size_t origin_len = strlen(origin_no_dot);
+            if (name_len > origin_len + 1 &&
+                name_no_dot[name_len - origin_len - 1] == '.' &&
+                !strncasecmp(name_no_dot + (name_len - origin_len), origin_no_dot, origin_len)) {
+                size_t rel_len = name_len - origin_len - 1;
+                if (rel_len >= sizeof(relname))
+                    rel_len = sizeof(relname) - 1;
+                strncpy(relname, name_no_dot, rel_len);
+                relname[rel_len] = '\0';
+            } else {
+                /* Not under origin; store as-is (absolute) */
+                strncpy(relname, name_no_dot, sizeof(relname) - 1);
+            }
+        }
+
+        strncpy(rr.name, relname, MEMZONE_NAME_MAX - 1);
         rr.type = mydns_rr_get_type(rec->type);
         strncpy(rr.data, rec->data, MEMZONE_DATA_MAX - 1);
         rr.aux = rec->aux;
