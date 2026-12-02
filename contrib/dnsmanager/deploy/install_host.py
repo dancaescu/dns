@@ -46,6 +46,24 @@ def service_active(name):
     return subprocess.run(['systemctl', 'is-active', '--quiet', name]).returncode == 0
 
 
+def native_queries(names=None):
+    import dns.message
+    import dns.query
+    if names is None:
+        names = run(['mysql', '-NBe', "SELECT origin FROM did.soa WHERE active='Y' AND deleted_at IS NULL ORDER BY id LIMIT 3"], text=True).split()
+    results = []
+    for name in names:
+        for protocol in ['udp', 'tcp']:
+            try:
+                query = dns.message.make_query(name, 'SOA')
+                response = getattr(dns.query, protocol)(query, '127.0.0.1', timeout=5)
+                results.append({'name': name, 'protocol': protocol, 'rcode': response.rcode(),
+                                'answers': sorted(r.to_text() for rrset in response.answer for r in rrset)})
+            except Exception:
+                results.append({'name': name, 'protocol': protocol, 'failed': True})
+    return results
+
+
 def extract(root, manifest):
     if digest(root / 'payload.tar.gz') != manifest['archiveSha256']:
         raise RuntimeError('Artifact transport hash differs')
@@ -178,6 +196,10 @@ def main():
                 backup(path, root / 'backups')
             state['mydnsWasActive'] = service_active('mydns')
             state['apiWasActive'] = service_active('dnsmanager')
+            if state['mydnsWasActive']:
+                state['nativeDnsBefore'] = native_queries()
+                if not any(row.get('rcode') == 0 and row.get('answers') for row in state['nativeDnsBefore']):
+                    raise RuntimeError('No healthy authoritative DNS baseline; refusing activation')
             state['portalProfileHash'] = digest('/etc/multitel/database.ini')
             save(receipt, state)
             release = extract(root, manifest)
@@ -227,6 +249,12 @@ def main():
                 time.sleep(2)
                 if not service_active('mydns'):
                     raise RuntimeError('MyDNS did not return healthy')
+                state['nativeDnsAfter'] = native_queries(sorted({r['name'] for r in state['nativeDnsBefore']}))
+                old = {(r['name'], r['protocol']): r for r in state['nativeDnsBefore']}
+                for row in state['nativeDnsAfter']:
+                    previous = old[(row['name'], row['protocol'])]
+                    if previous.get('rcode') == 0 and previous.get('answers') and row != previous:
+                        raise RuntimeError('Authoritative DNS response changed after activation')
             elif service_active('mydns'):
                 raise RuntimeError('Previously inactive MyDNS was unexpectedly started')
             if digest('/etc/multitel/database.ini') != state['portalProfileHash']:
